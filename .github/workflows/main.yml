@@ -1,0 +1,17 @@
+name: Bot Trading 4PM-10PM Perth
+on:
+  schedule:
+    - cron: '55 7 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  ejecutar-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install yfinance pandas ta requests pytz
+      - run: python3 -u radar_nube.py
