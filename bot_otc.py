@@ -47,7 +47,7 @@ DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}   # 0=lunes ... 5=sabado, 6=domingo
 
 MIN_PUNTOS = 4            # puntos minimos (de 8) para alertar
 COOLDOWN_SEG = 600        # pausa por par despues de una alerta
-HISTORIAL_SEG = 21600     # 6 horas de velas de 1m (baja a 14400 si da error)
+HISTORIAL_SEG = 3600     # 6 horas de velas de 1m (baja a 14400 si da error)
 LOTE = 50                 # operaciones por tabla
 ESTADO_ARCH = "estado.json"
 
