@@ -1,16 +1,12 @@
 """
 Bot de alertas OTC (Pocket Option) -> Telegram
 
-- Lee velas de 1 minuto OTC directamente de Pocket Option (sin Yahoo)
-- Ventana operativa: 16:00 a 22:00 hora de Perth, TODOS los dias (sab y dom incluidos)
+- Lee velas de 1 minuto OTC directamente de Pocket Option
+- Ventana operativa: 16:00 a 22:00 hora de Perth, TODOS los dias
 - 15 divisas, misma logica para todas: alerta con minimo 4 de 8 puntos
-- Pre-alerta al segundo :40, entrada oficial al :02, auditoria a 2 y 3 minutos
-- Tabla cada 50 operaciones por temporalidad (2 min y 3 min)
-- Los contadores se guardan en estado.json (en GitHub se conservan con actions/cache)
-
-Variables de entorno:
-    PO_SSID, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
-    IGNORAR_VENTANA=1   -> modo prueba: ignora el horario y se detiene a los 20 min
+- Pre-alerta al segundo :40, entrada oficial al :02, auditoria a 2, 3, 5 y 10 minutos
+- Tabla cada 50 operaciones por temporalidad (2, 3, 5 y 10 min)
+- Los contadores se guardan en estado.json
 """
 import asyncio
 import json
@@ -33,7 +29,6 @@ SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-# CAMBIA ESTA LISTA por tus 15 divisas (sin el sufijo _otc)
 PARES = [
     "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY",
     "GBPJPY", "GBPAUD", "CHFJPY", "EURGBP", "AUDCAD",
@@ -45,10 +40,11 @@ HORA_INICIO = 16                  # 4 PM Perth
 HORA_FIN = 22                     # 10 PM Perth
 DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}   # 0=lunes ... 5=sabado, 6=domingo
 
-MIN_PUNTOS = 4            # puntos minimos (de 8) para alertar
-COOLDOWN_SEG = 600        # pausa por par despues de una alerta
-HISTORIAL_SEG = 18000     # 6 horas de velas de 1m (baja a 14400 si da error)
-LOTE = 50                 # operaciones por tabla
+TIEMPOS = (2, 3, 5, 10)           # temporalidades de auditoria en minutos
+MIN_PUNTOS = 4                    # puntos minimos (de 8) para alertar
+COOLDOWN_SEG = 600                # pausa por par despues de una alerta
+HISTORIAL_SEG = 18000             # 5 horas de velas de 1m (necesario para EMA50 en 5m)
+LOTE = 50                         # operaciones por tabla
 ESTADO_ARCH = "estado.json"
 
 # RSI comun para todas las divisas
@@ -57,8 +53,7 @@ RSI_VENTA = (32.0, 50.0)
 ADX_MIN = 22.0
 
 EN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
-PRUEBA = bool(os.environ.get("IGNORAR_VENTANA"))
-MAX_RUN_SEG = 21300       # GitHub corta cada ejecucion a las 6 h; salimos antes y limpio
+MAX_RUN_SEG = 21300               # GitHub corta cada ejecucion a las 6 h; salimos antes y limpio
 
 
 # ------------------------------ INDICADORES ------------------------------
@@ -194,8 +189,6 @@ def evaluar(c):
 
 # -------------------------------- HORARIO --------------------------------
 def en_ventana(ts=None):
-    if PRUEBA:
-        return True
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
     return dt.weekday() in DIAS_ACTIVOS and HORA_INICIO <= dt.hour < HORA_FIN
 
@@ -213,7 +206,7 @@ def _enviar(texto):
         {"chat_id": CHAT_ID, "text": texto, "parse_mode": "HTML"}
     ).encode()
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data
+        f"https://telegram.org{TOKEN}/sendMessage", data=data
     )
     try:
         urllib.request.urlopen(req, timeout=10).read()
@@ -234,7 +227,7 @@ def lote_vacio():
     return {"g": 0, "p": 0, "filas": []}
 
 
-lotes = {2: lote_vacio(), 3: lote_vacio()}
+lotes = {t: lote_vacio() for t in TIEMPOS}
 
 
 def guardar_estado():
@@ -250,7 +243,9 @@ def cargar_estado():
         with open(ESTADO_ARCH, encoding="utf-8") as f:
             data = json.load(f)
         for k, v in data.items():
-            lotes[int(k)] = {"g": v["g"], "p": v["p"], "filas": v["filas"]}
+            t = int(k)
+            if t in lotes:
+                lotes[t] = {"g": v["g"], "p": v["p"], "filas": v["filas"]}
         print("Estado restaurado:", {k: (v["g"], v["p"]) for k, v in lotes.items()})
     except FileNotFoundError:
         pass
@@ -288,7 +283,7 @@ async def reportar_lote(minutos):
 async def auditar(api, par, direc, precio, ts_ent, rsi_v, adx_v):
     pip = pip_de(par)
     try:
-        for minutos in (2, 3):
+        for minutos in TIEMPOS:
             espera = ts_ent + minutos * 60 - time.time()
             if espera > 0:
                 await asyncio.sleep(espera)
@@ -310,6 +305,7 @@ async def auditar(api, par, direc, precio, ts_ent, rsi_v, adx_v):
                 guardar_estado()
             tot = lt["g"] + lt["p"]
             pct = 100 * lt["g"] / tot if tot else 0
+            await enviar(
             await enviar(
                 f"{icono} {par} {direc} a {minutos} min: {mov:+.1f} pips\n"
                 f"Acumulado {minutos} min: {lt['g']}/{tot} ({pct:.1f}%)"
@@ -347,6 +343,7 @@ async def analizar_todos(api, cerradas):
         except Exception as e:
             res.append(e)
         await asyncio.sleep(0.25)
+
     errores = [r for r in res if isinstance(r, Exception)]
     if len(errores) == len(res):
         fallos["seguidos"] += 1
@@ -382,7 +379,7 @@ async def main():
     await asyncio.sleep(5)
     try:
         bal = await asyncio.wait_for(api.balance(), 30)
-        if not EN_GITHUB:           # en un repo publico los logs los ve cualquiera
+        if not EN_GITHUB:
             print("Balance:", bal)
     except Exception as e:
         await enviar(
@@ -391,10 +388,10 @@ async def main():
         )
         return
 
+    tiempos_txt = ", ".join(str(t) for t in TIEMPOS)
     await enviar(
         f"🤖 Bot OTC activo: {len(PARES)} divisas, mín {MIN_PUNTOS}/8 puntos, "
-        f"{HORA_INICIO}:00-{HORA_FIN}:00 Perth"
-        + (" (modo prueba 20 min)" if PRUEBA else "")
+        f"tiempos {tiempos_txt} min | {HORA_INICIO}:00-{HORA_FIN}:00 Perth"
     )
 
     inicio = time.time()
@@ -402,12 +399,9 @@ async def main():
     while True:
         try:
             ahora = time.time()
-            if PRUEBA and ahora - inicio > 1200:
-                break
             if EN_GITHUB and ahora - inicio > MAX_RUN_SEG:
                 break
-            if (EN_GITHUB and not PRUEBA and ventana_terminada(ahora)
-                    and not hay_activos()):
+            if EN_GITHUB and ventana_terminada(ahora) and not hay_activos():
                 break
 
             seg = int(ahora) % 60
@@ -419,7 +413,7 @@ async def main():
                 for par, direc, pts, c in await analizar_todos(api, cerradas=False):
                     await enviar(
                         f"⚠️ PREPÁRATE 20s\n{par} {direc} ({pts}/8)\n"
-                        f"Abre {par} OTC, tiempo 2 min."
+                        f"Abre {par} OTC, tiempos {tiempos_txt} min."
                     )
 
             if (2 <= seg < 12 and ("ent", minuto) not in hechos
@@ -433,7 +427,7 @@ async def main():
                     estado[par]["activo"] = True
                     icono = "🟢 ENTRAR COMPRA" if direc == "COMPRA" else "🔴 ENTRAR VENTA"
                     await enviar(
-                        f"{icono}\n{par} OTC ({pts}/8)\n"
+                        f"{icono}\n{par} OTC ({pts}/8) | {tiempos_txt} min\n"
                         f"Precio {c['close']:.5f} | RSI {c['rsi']:.1f} | "
                         f"CCI {c['cci']:.0f} | ADX(5m) {c['adx5']:.1f}"
                     )
@@ -449,12 +443,12 @@ async def main():
         await asyncio.sleep(0.25)
 
     guardar_estado()
-    r2, r3 = lotes[2], lotes[3]
-    await enviar(
-        "🔚 Sesión terminada\n"
-        f"2 min: {r2['g']}G/{r2['p']}P (lote {r2['g'] + r2['p']}/{LOTE})\n"
-        f"3 min: {r3['g']}G/{r3['p']}P (lote {r3['g'] + r3['p']}/{LOTE})"
+    resumen = "\n".join(
+        f"{t} min: {lotes[t]['g']}G/{lotes[t]['p']}P "
+        f"(lote {lotes[t]['g'] + lotes[t]['p']}/{LOTE})"
+        for t in TIEMPOS
     )
+    await enviar(f"🔚 Sesión terminada\n{resumen}")
 
 
 if __name__ == "__main__":
