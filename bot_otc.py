@@ -306,7 +306,6 @@ async def auditar(api, par, direc, precio, ts_ent, rsi_v, adx_v):
             tot = lt["g"] + lt["p"]
             pct = 100 * lt["g"] / tot if tot else 0
             await enviar(
-            await enviar(
                 f"{icono} {par} {direc} a {minutos} min: {mov:+.1f} pips\n"
                 f"Acumulado {minutos} min: {lt['g']}/{tot} ({pct:.1f}%)"
             )
