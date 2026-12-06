@@ -108,6 +108,10 @@ def adx(h, l, c, n=14):
 
 
 # ------------------------------- DATOS -----------------------------------
+# ------------------------------- DATOS -----------------------------------
+velas_vivo = {p: {} for p in PARES}
+
+
 def a_df(velas):
     df = pd.DataFrame(velas)
     df["dt"] = pd.to_datetime(df["time"], unit="s", utc=True)
@@ -115,80 +119,68 @@ def a_df(velas):
     return df[["time", "open", "high", "low", "close"]].astype(float)
 
 
-def recortar(df, cerradas):
-    """cerradas=True: solo velas ya cerradas. False: incluye la que esta formandose."""
+async def escuchar_par(api, par):
+    """Recibe ticks en tiempo real de Pocket Option y arma velas de 1m exactas."""
+    # Carga historial inicial solo si es fresco
+    try:
+        v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, HISTORIAL_SEG), 20)
+        df = a_df(v)
+        if not df.empty and (time.time() - df["time"].iloc[-1] <= 150):
+            for _, row in df.iterrows():
+                m = int(row["time"])
+                velas_vivo[par][m] = {
+                    "time": m, "open": row["open"], "high": row["high"],
+                    "low": row["low"], "close": row["close"],
+                }
+    except Exception:
+        pass
+
+    # Stream en vivo tick a tick
+    while True:
+        try:
+            stream = await api.subscribe_symbol(f"{par}_otc")
+            async for tick in stream:
+                precio = float(tick.get("price") or tick.get("close") or tick.get("value"))
+                ts = float(tick.get("time") or tick.get("timestamp") or time.time())
+                if ts > 1e12:
+                    ts /= 1000.0
+                m = int(ts) // 60 * 60
+                bucket = velas_vivo[par]
+                if m not in bucket:
+                    bucket[m] = {
+                        "time": m, "open": precio, "high": precio,
+                        "low": precio, "close": precio,
+                    }
+                    if len(bucket) > 120:
+                        for viejo in sorted(bucket.keys())[:-120]:
+                            del bucket[viejo]
+                else:
+                    v_actual = bucket[m]
+                    v_actual["high"] = max(v_actual["high"], precio)
+                    v_actual["low"] = min(v_actual["low"], precio)
+                    v_actual["close"] = precio
+        except Exception as e:
+            print(f"Reconectando stream {par}: {e}")
+            await asyncio.sleep(3)
+
+
+def obtener_df_vivo(par, cerradas):
+    bucket = velas_vivo[par]
+    if not bucket:
+        return pd.DataFrame()
+    df = a_df(list(bucket.values()))
     minuto = int(time.time()) // 60 * 60
     return df[df["time"] < minuto] if cerradas else df[df["time"] <= minuto]
 
 
-async def velas_par(api, par):
-    v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, HISTORIAL_SEG), 25)
-    return a_df(v)
-
-
 async def precio_actual(api, par):
-    v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, 180), 25)
+    bucket = velas_vivo[par]
+    if bucket:
+        ultimo_m = max(bucket.keys())
+        if time.time() - ultimo_m <= 120:
+            return float(bucket[ultimo_m]["close"])
+    v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, 180), 20)
     return float(a_df(v)["close"].iloc[-1])
-
-
-def calcular(df):
-    if len(df) < 30:
-        return None
-    d5 = df.resample("5min").agg(
-        {"open": "first", "high": "max", "low": "min", "close": "last"}
-    ).dropna()
-    if len(d5) < 11:
-        return None
-    c = df["close"]
-    mh = macd_hist(c)
-    k, d = stoch(df["high"], df["low"], c)
-    out = {
-        "close": c.iloc[-1],
-        "open": df["open"].iloc[-1],
-        "ema9": ema(c, 9).iloc[-1],
-        "ema21": ema(c, 21).iloc[-1],
-        "rsi": rsi(c).iloc[-1],
-        "macd_hist": mh.iloc[-1],
-        "macd_hist_prev": mh.iloc[-2],
-        "k": k.iloc[-1],
-        "d": d.iloc[-1],
-        "cci": cci(df["high"], df["low"], c).iloc[-1],
-        "adx5": adx(d5["high"], d5["low"], d5["close"], n=7).iloc[-1],
-        "ema50_5m": ema(d5["close"], 10).iloc[-1],
-
-    }
-    if any(pd.isna(v) for v in out.values()):
-        return None
-    return out
-
-
-def evaluar(c):
-    compra = [
-        c["close"] > c["ema9"] >= c["ema21"],
-        RSI_COMPRA[0] <= c["rsi"] <= RSI_COMPRA[1],
-        c["macd_hist"] > c["macd_hist_prev"],
-        c["k"] > c["d"] and 30 <= c["k"] <= 78,
-        65 <= c["cci"] <= 135,
-        c["close"] > c["open"],
-        c["adx5"] > ADX_MIN,
-        c["close"] > c["ema50_5m"],
-    ]
-    venta = [
-        c["close"] < c["ema9"] <= c["ema21"],
-        RSI_VENTA[0] <= c["rsi"] <= RSI_VENTA[1],
-        c["macd_hist"] < c["macd_hist_prev"],
-        c["k"] < c["d"] and 22 <= c["k"] <= 70,
-        -135 <= c["cci"] <= -65,
-        c["close"] < c["open"],
-        c["adx5"] > ADX_MIN,
-        c["close"] < c["ema50_5m"],
-    ]
-    pc, pv = sum(compra), sum(venta)
-    if pc >= MIN_PUNTOS and pc > pv:
-        return "COMPRA", pc
-    if pv >= MIN_PUNTOS and pv > pc:
-        return "VENTA", pv
-    return None, max(pc, pv)
 
 
 # -------------------------------- HORARIO --------------------------------
@@ -325,9 +317,6 @@ async def auditar(api, par, direc, precio, ts_ent, rsi_v, adx_v):
 
 
 # --------------------------------- BUCLE ---------------------------------
-fallos = {"seguidos": 0, "avisado": False}
-
-
 def disponible(par):
     e = estado[par]
     return (not e["activo"]) and (time.time() - e["ultimo"] >= COOLDOWN_SEG)
@@ -337,39 +326,14 @@ def hay_activos():
     return any(e["activo"] for e in estado.values())
 
 
-async def analizar_todos(api, cerradas):
+async def analizar_todos(cerradas):
     pares = [p for p in PARES if disponible(p)]
     if not pares:
         return []
-    res = []
-    for p in pares:
-        try:
-            df = await velas_par(api, p)
-            res.append(df)
-        except Exception as e:
-            res.append(e)
-        await asyncio.sleep(0.25)
-
-    errores = [r for r in res if isinstance(r, Exception)]
-    if len(errores) == len(res):
-        fallos["seguidos"] += 1
-        print("Fallo leyendo velas:", repr(errores[0])[:200])
-        if fallos["seguidos"] >= 3 and not fallos["avisado"]:
-            fallos["avisado"] = True
-            await enviar(
-                "⚠️ No puedo leer velas de Pocket Option desde hace unos minutos. "
-                "Posible SSID caducado: copia uno nuevo y actualiza PO_SSID."
-            )
-    else:
-        fallos["seguidos"] = 0
-        fallos["avisado"] = False
     senales = []
-    for par, df in zip(pares, res):
-        if isinstance(df, Exception):
-            continue
-        df_rec = recortar(df, cerradas)
+    for par in pares:
+        df_rec = obtener_df_vivo(par, cerradas)
         if df_rec.empty or (time.time() - df_rec["time"].iloc[-1] > 150):
-            print(f"⚠️ {par}: velas desactualizadas, ignorando.")
             continue
         c = calcular(df_rec)
         if c is None:
@@ -398,10 +362,14 @@ async def main():
         )
         return
 
+    for p in PARES:
+        asyncio.create_task(escuchar_par(api, p))
+
     tiempos_txt = ", ".join(str(t) for t in TIEMPOS)
     await enviar(
-        f"🤖 Bot OTC activo: {len(PARES)} divisas, mín {MIN_PUNTOS}/8 puntos, "
-        f"tiempos {tiempos_txt} min | {HORA_INICIO}:00-{HORA_FIN}:00 Perth"
+        f"🤖 Bot OTC activo (stream en vivo): {len(PARES)} divisas, "
+        f"mín {MIN_PUNTOS}/8 puntos, tiempos {tiempos_txt} min | "
+        f"{HORA_INICIO}:00-{HORA_FIN}:00 Perth"
     )
 
     inicio = time.time()
@@ -420,7 +388,7 @@ async def main():
             if (40 <= seg < 50 and ("pre", minuto) not in hechos
                     and en_ventana(ahora)):
                 hechos.add(("pre", minuto))
-                for par, direc, pts, c in await analizar_todos(api, cerradas=False):
+                for par, direc, pts, c in await analizar_todos(cerradas=False):
                     await enviar(
                         f"⚠️ PREPÁRATE 20s\n{par} {direc} ({pts}/8)\n"
                         f"Abre {par} OTC, tiempos {tiempos_txt} min."
@@ -429,7 +397,7 @@ async def main():
             if (2 <= seg < 12 and ("ent", minuto) not in hechos
                     and en_ventana(ahora - 10)):
                 hechos.add(("ent", minuto))
-                for par, direc, pts, c in await analizar_todos(api, cerradas=True):
+                for par, direc, pts, c in await analizar_todos(cerradas=True):
                     if not disponible(par):
                         continue
                     ts = int(time.time())
@@ -463,3 +431,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
