@@ -182,6 +182,63 @@ async def precio_actual(api, par):
     v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, 180), 20)
     return float(a_df(v)["close"].iloc[-1])
 
+def calcular(df):
+    if len(df) < 30:
+        return None
+    d5 = df.resample("5min").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}
+    ).dropna()
+    if len(d5) < 11:
+        return None
+    c = df["close"]
+    mh = macd_hist(c)
+    k, d = stoch(df["high"], df["low"], c)
+    out = {
+        "close": c.iloc[-1],
+        "open": df["open"].iloc[-1],
+        "ema9": ema(c, 9).iloc[-1],
+        "ema21": ema(c, 21).iloc[-1],
+        "rsi": rsi(c).iloc[-1],
+        "macd_hist": mh.iloc[-1],
+        "macd_hist_prev": mh.iloc[-2],
+        "k": k.iloc[-1],
+        "d": d.iloc[-1],
+        "cci": cci(df["high"], df["low"], c).iloc[-1],
+        "adx5": adx(d5["high"], d5["low"], d5["close"], n=7).iloc[-1],
+        "ema50_5m": ema(d5["close"], 10).iloc[-1],
+    }
+    if any(pd.isna(v) for v in out.values()):
+        return None
+    return out
+
+
+def evaluar(c):
+    compra = [
+        c["close"] > c["ema9"] >= c["ema21"],
+        RSI_COMPRA[0] <= c["rsi"] <= RSI_COMPRA[1],
+        c["macd_hist"] > c["macd_hist_prev"],
+        c["k"] > c["d"] and 30 <= c["k"] <= 78,
+        65 <= c["cci"] <= 135,
+        c["close"] > c["open"],
+        c["adx5"] > ADX_MIN,
+        c["close"] > c["ema50_5m"],
+    ]
+    venta = [
+        c["close"] < c["ema9"] <= c["ema21"],
+        RSI_VENTA[0] <= c["rsi"] <= RSI_VENTA[1],
+        c["macd_hist"] < c["macd_hist_prev"],
+        c["k"] < c["d"] and 22 <= c["k"] <= 70,
+        -135 <= c["cci"] <= -65,
+        c["close"] < c["open"],
+        c["adx5"] > ADX_MIN,
+        c["close"] < c["ema50_5m"],
+    ]
+    pc, pv = sum(compra), sum(venta)
+    if pc >= MIN_PUNTOS and pc > pv:
+        return "COMPRA", pc
+    if pv >= MIN_PUNTOS and pv > pc:
+        return "VENTA", pv
+    return None, max(pc, pv)
 
 # -------------------------------- HORARIO --------------------------------
 def en_ventana(ts=None):
