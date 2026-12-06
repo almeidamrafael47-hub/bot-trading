@@ -4,11 +4,6 @@ on:
   schedule:
     - cron: "58 7 * * *"      # 15:58 Perth (07:58 UTC), todos los dias
   workflow_dispatch:
-    inputs:
-      prueba:
-        description: "Modo prueba: ignora el horario y se detiene a los 20 min"
-        type: boolean
-        default: true
 
 concurrency:
   group: bot-otc
@@ -37,8 +32,9 @@ jobs:
 
       - name: Ejecutar bot
         env:
+          PYTHONUNBUFFERED: "1"
           PO_SSID: ${{ secrets.PO_SSID }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          IGNORAR_VENTANA: ${{ (github.event_name == 'workflow_dispatch' && inputs.prueba) && '1' || '' }}
-        run: python bot_otc.py
+        run: python -u bot_otc.py
+
