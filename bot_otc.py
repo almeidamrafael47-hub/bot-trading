@@ -366,7 +366,11 @@ async def analizar_todos(api, cerradas):
     for par, df in zip(pares, res):
         if isinstance(df, Exception):
             continue
-        c = calcular(recortar(df, cerradas))
+        df_rec = recortar(df, cerradas)
+        if df_rec.empty or (time.time() - df_rec["time"].iloc[-1] > 150):
+            print(f"⚠️ {par}: velas desactualizadas, ignorando.")
+            continue
+        c = calcular(df_rec)
         if c is None:
             continue
         direc, pts = evaluar(c)
