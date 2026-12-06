@@ -46,7 +46,7 @@ DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}   # 0=lunes ... 5=sabado, 6=domingo
 TIEMPOS = (2, 3, 5, 10)           # temporalidades de auditoria en minutos
 MIN_PUNTOS = 4                    # puntos minimos (de 8) para alertar
 COOLDOWN_SEG = 600                # pausa por par despues de una alerta
-HISTORIAL_SEG = 18000             # 5 horas de velas de 1m (necesario para EMA50 en 5m)
+HISTORIAL_SEG = 3600             # 5 horas de velas de 1m (necesario para EMA50 en 5m)
 LOTE = 50                         # operaciones por tabla
 ESTADO_ARCH = "estado.json"
 
@@ -132,12 +132,12 @@ async def precio_actual(api, par):
 
 
 def calcular(df):
-    if len(df) < 60:
+    if len(df) < 30:
         return None
     d5 = df.resample("5min").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}
     ).dropna()
-    if len(d5) < 52:
+    if len(d5) < 11:
         return None
     c = df["close"]
     mh = macd_hist(c)
@@ -153,8 +153,9 @@ def calcular(df):
         "k": k.iloc[-1],
         "d": d.iloc[-1],
         "cci": cci(df["high"], df["low"], c).iloc[-1],
-        "adx5": adx(d5["high"], d5["low"], d5["close"]).iloc[-1],
-        "ema50_5m": ema(d5["close"], 50).iloc[-1],
+        "adx5": adx(d5["high"], d5["low"], d5["close"], n=7).iloc[-1],
+        "ema50_5m": ema(d5["close"], 10).iloc[-1],
+
     }
     if any(pd.isna(v) for v in out.values()):
         return None
