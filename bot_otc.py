@@ -26,7 +26,8 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
 SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'.strip()
-TOKEN = "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
+_raw_tok = "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
+TOKEN = _raw_tok[-46:] if len(_raw_tok) > 46 else _raw_tok
 CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 
 
