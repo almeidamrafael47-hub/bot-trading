@@ -25,9 +25,9 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
-SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'.strip()
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 PARES = [
     "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY",
