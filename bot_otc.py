@@ -36,7 +36,7 @@ PARES = [
 ]
 
 TZ = ZoneInfo("Australia/Perth")
-HORA_INICIO = 16                  # 4 PM Perth
+HORA_INICIO = 00                   # 4 PM Perth
 HORA_FIN = 22                     # 10 PM Perth
 DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}   # 0=lunes ... 5=sabado, 6=domingo
 
