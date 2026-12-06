@@ -35,7 +35,7 @@ CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 PARES = [
     "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY",
     "GBPJPY", "GBPAUD", "CHFJPY", "EURGBP", "AUDCAD",
-    "AUDJPY", "EURAUD", "USDCAD", "USDCHF", "NZDUSD",
+    "AUDJPY", "CADJPY", "USDCAD", "USDCHF", "NZDUSD",
 ]
 
 TZ = ZoneInfo("Australia/Perth")
