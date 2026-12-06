@@ -11,6 +11,7 @@ Bot de alertas OTC (Pocket Option) -> Telegram
 import asyncio
 import json
 import os
+import re
 import time
 import warnings
 import urllib.parse
@@ -26,8 +27,8 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
 SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'.strip()
-_raw_tok = "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
-TOKEN = _raw_tok[-46:] if len(_raw_tok) > 46 else _raw_tok
+_m = re.search(r"\d{8,12}:[A-Za-z0-9_-]{35}", os.environ.get("TELEGRAM_TOKEN", ""))
+TOKEN = _m.group(0) if _m else ""
 CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 
 
