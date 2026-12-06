@@ -26,8 +26,9 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
 SSID = os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID'.strip()
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TOKEN = "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
+CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
+
 
 PARES = [
     "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY",
