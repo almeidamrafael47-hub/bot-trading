@@ -208,14 +208,24 @@ def _enviar(texto):
     dominio = "api." + "telegram.org"
     tok = TOKEN.split("/")[-1].lstrip("bot")
     url = f"https://{dominio}/bot{tok}/sendMessage"
-    data = urllib.parse.urlencode(
-        {"chat_id": CHAT_ID, "text": texto, "parse_mode": "HTML"}
-    ).encode()
-    req = urllib.request.Request(url, data=data)
     try:
-        urllib.request.urlopen(req, timeout=10).read()
+        import requests
+        r = requests.post(
+            url,
+            data={"chat_id": CHAT_ID, "text": texto, "parse_mode": "HTML"},
+            proxies={"http": None, "https": None},
+            timeout=10,
+        )
+        if not r.ok:
+            print("Error Telegram HTTP:", r.status_code, r.text[:120])
     except Exception as e:
         print("Error Telegram:", e)
+
+
+async def enviar(texto):
+    print(texto)
+    await asyncio.to_thread(_enviar, texto)
+
 
 
 # ------------------------------- ESTADO ----------------------------------
