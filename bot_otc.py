@@ -1,14 +1,12 @@
 """
-Bot de alertas OTC (Pocket Option) -> Telegram [v4_sr_otc]
+Bot de alertas OTC (Pocket Option) -> Telegram [v5_m5_m15_fade]
 
-1. 21 pares OTC con manejo silencioso de Invalid asset
-2. Cache rapido de Payout (>= 75%) actualizado en segundo plano cada 60s
-3. Techos y Pisos reales en M5 (200 velas): >= 2 toques separados por >= 8 velas M5,
-   sin ruptura posterior, tolerancia 0.15 * ATR(M5) y recalculo solo al cierre de vela M5
-4. Estrategia REV a 5 min: ADX(5m) <= 55, PTS == 3/3 en noche (18-24h Perth) y >= 2/3 resto del dia,
-   disparo inmediato en 1ra vela de giro (segundos 02 a 05)
-5. Congelamiento cruzado de 15 min (900s) por moneda individual al perder (LOS) + MAX_ALERTAS_MIN = 1
-6. ID unico (id_op) en estado.json para cero duplicados en relevos de GitHub Actions
+- Payout minimo >= 85% en tiempo real
+- FADE (2 min): invierte senales debiles de tendencia (5/8 o 6/8 pts)
+- TEND (3 min): entra a favor solo en tendencias fuertes (7/8 u 8/8 pts)
+- REV5 (5 min): rebote en muros reales de M5 (200 velas, zona 0.30 ATR)
+- REV10 (10 min): rebote macro en muros reales de M15 (100 velas = 25h) + RSI (72/28) + Estocastico extremo
+- Congelamiento cruzado de 15 min por moneda al perder + 3 reintentos Telegram + ID unico
 """
 import asyncio
 import html
@@ -30,7 +28,7 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
-VERSION_ESTRATEGIA = "v4_sr_otc"        # Resetea tablas a 0 al cambiar version
+VERSION_ESTRATEGIA = "v5_m5_m15_fade"   # Resetea tablas a 0 al cambiar version
 
 SSID = (os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID').strip()
 _m = re.search(r"\d{8,12}:[A-Za-z0-9_-]{35}", os.environ.get("TELEGRAM_TOKEN", ""))
@@ -48,31 +46,37 @@ HORA_INICIO = 0                   # 24 horas activo
 HORA_FIN = 24                     # 24 horas activo
 DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}
 
-TIEMPOS = (2, 3, 5)               # REV opera a 5 min; TEND audita 2 y 3 min
-PAYOUT_MIN = 75                   # Payout minimo requerido (%)
-MIN_PUNTOS_TEND = 5               # Minimo 5/8 pts para Tendencia (2 y 3 min)
+TIEMPOS = (2, 3, 5, 10)           # 2m=FADE, 3m=TEND, 5m=REV5(M5), 10m=REV10(M15)
+PAYOUT_MIN = 85                   # Payout minimo requerido (>= 85%)
 MAX_ALERTAS_MIN = 1               # Maximo 1 alerta por minuto
-COOLDOWN_WIN_SEG = 180            # 3 min de descanso por par tras ganar (WIN)
-BLOQUEO_DIVISA_SEG = 900          # 15 min de congelamiento por moneda tras perder (LOS)
+COOLDOWN_WIN_SEG = 180            # 3 min de descanso por par tras ganar
+BLOQUEO_DIVISA_SEG = 900          # 15 min de congelamiento por moneda tras perder
 
 HISTORIAL_M1_SEG = 3600           # 1 hora M1 inicial
-HISTORIAL_M5_SEG = 60000          # 200 velas M5 (200 * 300s)
+HISTORIAL_M5_SEG = 60000          # 200 velas M5 (~16.6h)
+HISTORIAL_M15_SEG = 90000         # 100 velas M15 (25h)
 MAX_VELAS_M1 = 120
 MAX_VELAS_M5 = 220
+MAX_VELAS_M15 = 120
 
 LOTE = 50
 ESTADO_ARCH = "estado.json"
 PUNTO_EQUILIBRIO = 52.1
 
-# Filtros Tendencia (2 y 3 min)
+# Filtros Tendencia / Fade (2 y 3 min)
 RSI_COMPRA = (50.0, 67.0)
 RSI_VENTA = (33.0, 50.0)
 ADX_MIN_TEND = 30.0
 
-# Filtros Reversion / Contra-tendencia (5 min)
-RSI_REV_VENTA = 68.0
-RSI_REV_COMPRA = 32.0
-ADX_MAX_REV = 55.0                # Prohibe REV si ADX(5m) > 55
+# Filtros Reversion M5 (5 min)
+RSI_REV5_VENTA = 68.0
+RSI_REV5_COMPRA = 32.0
+ADX_MAX_REV5 = 55.0
+
+# Filtros Reversion Macro M15 (10 min)
+RSI_REV10_VENTA = 72.0
+RSI_REV10_COMPRA = 28.0
+ADX_MAX_REV10 = 50.0
 
 EN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 MAX_RUN_SEG = 21300
@@ -139,7 +143,7 @@ def bollinger(close, n=20, k=2.0):
 
 # ---------------------- CACHE DE PAYOUTS Y ACTIVO ------------------------
 activos_invalidos = set()
-payouts_cache = {}                # {par: int_payout}
+payouts_cache = {}
 
 
 async def consultar_payout_par(api, par):
@@ -171,15 +175,13 @@ async def tarea_actualizar_payouts(api):
         except Exception as e:
             print("Error actualizando cache de payouts:", e)
         await asyncio.sleep(60)
-
-
-# -------------------- TECHOS Y PISOS REALES EN M5 (200) ------------------
+# -------------------- TECHOS Y PISOS REALES (M5 Y M15) -------------------
 velas_m1 = {p: {} for p in PARES}
 velas_m5 = {p: {} for p in PARES}
-sr_m5_cache = {
-    p: {"ultimo_m5": 0, "techos": [], "pisos": [], "atr_m5": 0.0}
-    for p in PARES
-}
+velas_m15 = {p: {} for p in PARES}
+
+sr_m5_cache = {p: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for p in PARES}
+sr_m15_cache = {p: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for p in PARES}
 
 
 def a_df(velas):
@@ -189,38 +191,29 @@ def a_df(velas):
     return df[["time", "open", "high", "low", "close"]].astype(float)
 
 
-def recalcular_sr_m5(par):
-    """
-    Calcula techos y pisos reales sobre las ultimas 200 velas M5:
-    - Excluye la vela M5 abierta actual.
-    - Exige >= 2 toques/rechazos separados por >= 8 velas M5.
-    - Descarta niveles rotos por cierres posteriores de M5.
-    - Se ejecuta solo al cerrar una nueva vela de 5 minutos.
-    """
-    bucket = velas_m5[par]
-    if len(bucket) < 30:
+def recalcular_muros(bucket, cache_dict, par, periodo_seg, max_velas, sep_velas):
+    if len(bucket) < 25:
         return
-    m5_actual = int(time.time()) // 300 * 300
-    cerradas = [v for t, v in sorted(bucket.items()) if t < m5_actual][-200:]
-    if len(cerradas) < 25:
+    ts_actual = int(time.time()) // periodo_seg * periodo_seg
+    cerradas = [v for t, v in sorted(bucket.items()) if t < ts_actual][-max_velas:]
+    if len(cerradas) < 20:
         return
 
     ultimo_ts = cerradas[-1]["time"]
-    if sr_m5_cache[par]["ultimo_m5"] == ultimo_ts:
+    if cache_dict[par]["ultimo"] == ultimo_ts:
         return
 
-    df5 = a_df(cerradas)
-    highs = df5["high"].values
-    lows = df5["low"].values
-    closes = df5["close"].values
-    atr_val = float(atr_serie(df5["high"], df5["low"], df5["close"], n=14).iloc[-1])
+    df = a_df(cerradas)
+    highs = df["high"].values
+    lows = df["low"].values
+    closes = df["close"].values
+    atr_val = float(atr_serie(df["high"], df["low"], df["close"], n=14).iloc[-1])
     if np.isnan(atr_val) or atr_val <= 0:
         atr_val = float(np.mean(highs - lows))
 
-    tol_agrup = max(0.20 * atr_val, 1e-6)
-    n = len(df5)
+    tol_agrup = max(0.25 * atr_val, 1e-6)
+    n = len(df)
 
-    # Detectar fractales de giro en M5 (excluyendo ultimas 2 velas para no tomar el impulso en curso)
     picos = []
     valles = []
     for i in range(2, n - 2):
@@ -235,8 +228,7 @@ def recalcular_sr_m5(par):
             asignado = False
             for m in muros:
                 if abs(precio - m["precio"]) <= tol_agrup:
-                    # Solo cuenta como toque valido si esta separado por >= 8 velas M5 del toque anterior
-                    if idx - m["ultimo_idx"] >= 8:
+                    if idx - m["ultimo_idx"] >= sep_velas:
                         m["precio"] = (m["precio"] * m["toques"] + precio) / (m["toques"] + 1)
                         m["toques"] += 1
                         m["ultimo_idx"] = idx
@@ -249,37 +241,33 @@ def recalcular_sr_m5(par):
         for m in muros:
             if m["toques"] < 2:
                 continue
-            # Verificar que no haya sido roto por cierres posteriores de M5
             roto = False
             for j in range(m["ultimo_idx"] + 1, n):
-                if es_techo and closes[j] > m["precio"] + 0.10 * atr_val:
+                if es_techo and closes[j] > m["precio"] + 0.15 * atr_val:
                     roto = True
                     break
-                if (not es_techo) and closes[j] < m["precio"] - 0.10 * atr_val:
+                if (not es_techo) and closes[j] < m["precio"] - 0.15 * atr_val:
                     roto = True
                     break
             if not roto:
                 validos.append(m)
         return validos
 
-    sr_m5_cache[par] = {
-        "ultimo_m5": ultimo_ts,
+    cache_dict[par] = {
+        "ultimo": ultimo_ts,
         "techos": construir_muros(picos, es_techo=True),
         "pisos": construir_muros(valles, es_techo=False),
-        "atr_m5": atr_val,
+        "atr": atr_val,
     }
 
 
-def consultar_muro_m5(par, precio):
-    """
-    Evalua si el precio esta en zona de tolerancia (0.15 * ATR de M5) de un techo o piso real.
-    """
-    info = sr_m5_cache[par]
-    atr_val = info["atr_m5"]
+def consultar_muro(cache_dict, par, precio, mult_zona):
+    info = cache_dict[par]
+    atr_val = info["atr"]
     if atr_val <= 0:
         return False, False, 999.0, 999.0
 
-    zona = 0.15 * atr_val
+    zona = mult_zona * atr_val
     techos = info["techos"]
     pisos = info["pisos"]
 
@@ -299,6 +287,22 @@ async def descargar_historial_inicial(api, par):
     if par in activos_invalidos:
         return
     try:
+        v15 = await asyncio.wait_for(api.get_candles(f"{par}_otc", 900, HISTORIAL_M15_SEG), 25)
+        df15 = a_df(v15)
+        if not df15.empty:
+            for _, row in df15.tail(MAX_VELAS_M15).iterrows():
+                t15 = int(row["time"])
+                velas_m15[par][t15] = {
+                    "time": t15, "open": row["open"], "high": row["high"],
+                    "low": row["low"], "close": row["close"],
+                }
+            recalcular_muros(velas_m15[par], sr_m15_cache, par, 900, MAX_VELAS_M15, sep_velas=6)
+    except Exception as e:
+        if "Invalid asset" in str(e):
+            activos_invalidos.add(par)
+            return
+
+    try:
         v5 = await asyncio.wait_for(api.get_candles(f"{par}_otc", 300, HISTORIAL_M5_SEG), 25)
         df5 = a_df(v5)
         if not df5.empty:
@@ -308,7 +312,7 @@ async def descargar_historial_inicial(api, par):
                     "time": t5, "open": row["open"], "high": row["high"],
                     "low": row["low"], "close": row["close"],
                 }
-            recalcular_sr_m5(par)
+            recalcular_muros(velas_m5[par], sr_m5_cache, par, 300, MAX_VELAS_M5, sep_velas=8)
     except Exception as e:
         if "Invalid asset" in str(e):
             activos_invalidos.add(par)
@@ -361,12 +365,26 @@ async def escuchar_par(api, par):
                     if len(b5) > MAX_VELAS_M5:
                         for viejo in sorted(b5.keys())[:-MAX_VELAS_M5]:
                             del b5[viejo]
-                    recalcular_sr_m5(par)
+                    recalcular_muros(b5, sr_m5_cache, par, 300, MAX_VELAS_M5, sep_velas=8)
                 else:
                     v5 = b5[m5]
                     v5["high"] = max(v5["high"], precio)
                     v5["low"] = min(v5["low"], precio)
                     v5["close"] = precio
+
+                m15 = int(ts) // 900 * 900
+                b15 = velas_m15[par]
+                if m15 not in b15:
+                    b15[m15] = {"time": m15, "open": precio, "high": precio, "low": precio, "close": precio}
+                    if len(b15) > MAX_VELAS_M15:
+                        for viejo in sorted(b15.keys())[:-MAX_VELAS_M15]:
+                            del b15[viejo]
+                    recalcular_muros(b15, sr_m15_cache, par, 900, MAX_VELAS_M15, sep_velas=6)
+                else:
+                    v15 = b15[m15]
+                    v15["high"] = max(v15["high"], precio)
+                    v15["low"] = min(v15["low"], precio)
+                    v15["close"] = precio
         except Exception as e:
             if "Invalid asset" in str(e):
                 activos_invalidos.add(par)
@@ -457,13 +475,13 @@ def calcular(par, df1, df5):
         else:
             break
 
-    en_piso, en_techo, dist_piso_atr, dist_techo_atr = consultar_muro_m5(par, c1)
+    en_piso5, en_techo5, dist_piso5, dist_techo5 = consultar_muro(sr_m5_cache, par, c1, mult_zona=0.30)
+    en_piso15, en_techo15, _, _ = consultar_muro(sr_m15_cache, par, c1, mult_zona=0.35)
     rsi_s = rsi(c)
     sin_vela_gigante = cuerpo1 <= cuerpo_prom * 1.9
 
     out = {
         "close": c1, "open": o1,
-        "c2": c2, "o2": o2,
         "h1": h1, "l1": l1, "h2": h2, "l2": l2,
         "cuerpo1": cuerpo1, "cuerpo2": cuerpo2,
         "mecha_sup": mecha_sup, "mecha_inf": mecha_inf,
@@ -472,10 +490,9 @@ def calcular(par, df1, df5):
         "consec_rojas": consec_rojas,
         "prev_verdes": prev_verdes,
         "prev_rojas": prev_rojas,
-        "en_piso": en_piso,
-        "en_techo": en_techo,
-        "dist_piso_atr": dist_piso_atr,
-        "dist_techo_atr": dist_techo_atr,
+        "en_piso5": en_piso5, "en_techo5": en_techo5,
+        "dist_piso5": dist_piso5, "dist_techo5": dist_techo5,
+        "en_piso15": en_piso15, "en_techo15": en_techo15,
         "sin_vela_gigante": sin_vela_gigante,
         "ema9": ema(c, 9).iloc[-1],
         "ema21": ema(c, 21).iloc[-1],
@@ -484,6 +501,7 @@ def calcular(par, df1, df5):
         "macd_hist": mh.iloc[-1],
         "macd_hist_prev": mh.iloc[-2],
         "k": k.iloc[-1],
+        "k_prev": k.iloc[-2],
         "d": d.iloc[-1],
         "cci": cci(h, l, c).iloc[-1],
         "adx5": adx5_s.iloc[-1],
@@ -495,24 +513,26 @@ def calcular(par, df1, df5):
     if any(pd.isna(v) for v in out.values() if isinstance(v, (int, float))):
         return None
     return out
+
+
 def evaluar(c, hora_perth):
     resultados = []
 
-    # --- 1. ESTRATEGIA TENDENCIA (2 Y 3 MIN) ---
+    # --- 1. TENDENCIA (7-8/8 -> 3 MIN A FAVOR) Y FADE (5-6/8 -> 2 MIN EN CONTRA) ---
     adx_tend_ok = (c["adx5"] >= ADX_MIN_TEND) and (c["adx5"] >= c["adx5_prev"])
     rsi_comp_ok = RSI_COMPRA[0] <= c["rsi"] <= RSI_COMPRA[1]
     rsi_vent_ok = RSI_VENTA[0] <= c["rsi"] <= RSI_VENTA[1]
 
     vela_comp_ok = (
         c["consec_verdes"] == 2
-        and c["dist_techo_atr"] >= 0.30
+        and c["dist_techo5"] >= 0.30
         and c["mecha_sup"] <= c["rango1"] * 0.35
         and c["sin_vela_gigante"]
         and c["close"] < c["bb_up"]
     )
     vela_vent_ok = (
         c["consec_rojas"] == 2
-        and c["dist_piso_atr"] >= 0.30
+        and c["dist_piso5"] >= 0.30
         and c["mecha_inf"] <= c["rango1"] * 0.35
         and c["sin_vela_gigante"]
         and c["close"] > c["bb_low"]
@@ -529,8 +549,10 @@ def evaluar(c, hora_perth):
             adx_tend_ok,
             c["close"] > c["ema10_5m"],
         ])
-        if pts_c >= MIN_PUNTOS_TEND:
-            resultados.append(("TEND", "COMPRA", pts_c, 8, (2, 3)))
+        if pts_c >= 7:
+            resultados.append(("TEND", "COMPRA", pts_c, 8, (3,)))
+        elif 5 <= pts_c <= 6:
+            resultados.append(("FADE", "VENTA", pts_c, 8, (2,)))
 
     if adx_tend_ok and rsi_vent_ok and vela_vent_ok:
         pts_v = sum([
@@ -543,48 +565,62 @@ def evaluar(c, hora_perth):
             adx_tend_ok,
             c["close"] < c["ema10_5m"],
         ])
-        if pts_v >= MIN_PUNTOS_TEND:
-            resultados.append(("TEND", "VENTA", pts_v, 8, (2, 3)))
+        if pts_v >= 7:
+            resultados.append(("TEND", "VENTA", pts_v, 8, (3,)))
+        elif 5 <= pts_v <= 6:
+            resultados.append(("FADE", "COMPRA", pts_v, 8, (2,)))
 
-    # --- 2. ESTRATEGIA REVERSION EN MURO M5 (5 MIN) ---
-    if c["adx5"] <= ADX_MAX_REV:
-        pts_min_rev = 3 if (18 <= hora_perth < 24) else 2
+    # --- 2. REVERSION M5 (5 MIN) ---
+    if c["adx5"] <= ADX_MAX_REV5:
+        pts_min_rev5 = 3 if (18 <= hora_perth < 24) else 2
 
-        giro_bajista = (
-            c["close"] < c["open"]
-            and c["prev_verdes"] >= 3
-            and c["en_techo"]
-            and (c["rsi"] >= RSI_REV_VENTA or c["rsi_prev"] >= RSI_REV_VENTA)
-            and (c["close"] >= c["bb_up"] or c["h2"] >= c["bb_up"])
-        )
-        if giro_bajista:
-            conf_b = sum([
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and c["en_techo5"]
+                and (c["rsi"] >= RSI_REV5_VENTA or c["rsi_prev"] >= RSI_REV5_VENTA)
+                and (c["close"] >= c["bb_up"] or c["h2"] >= c["bb_up"])):
+            conf = sum([
                 c["cuerpo1"] >= c["cuerpo2"] * 0.65,
                 c["mecha_sup"] >= c["rango1"] * 0.20,
                 c["rsi"] < c["rsi_prev"],
             ])
-            if conf_b >= pts_min_rev:
-                resultados.append(("REV", "VENTA", conf_b, 3, (5,)))
+            if conf >= pts_min_rev5:
+                resultados.append(("REV5", "VENTA", conf, 3, (5,)))
 
-        giro_alcista = (
-            c["close"] > c["open"]
-            and c["prev_rojas"] >= 3
-            and c["en_piso"]
-            and (c["rsi"] <= RSI_REV_COMPRA or c["rsi_prev"] <= RSI_REV_COMPRA)
-            and (c["close"] <= c["bb_low"] or c["l2"] <= c["bb_low"])
-        )
-        if giro_alcista:
-            conf_a = sum([
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and c["en_piso5"]
+                and (c["rsi"] <= RSI_REV5_COMPRA or c["rsi_prev"] <= RSI_REV5_COMPRA)
+                and (c["close"] <= c["bb_low"] or c["l2"] <= c["bb_low"])):
+            conf = sum([
                 c["cuerpo1"] >= c["cuerpo2"] * 0.65,
                 c["mecha_inf"] >= c["rango1"] * 0.20,
                 c["rsi"] > c["rsi_prev"],
             ])
-            if conf_a >= pts_min_rev:
-                resultados.append(("REV", "COMPRA", conf_a, 3, (5,)))
+            if conf >= pts_min_rev5:
+                resultados.append(("REV5", "COMPRA", conf, 3, (5,)))
+
+    # --- 3. REVERSION MACRO M15 (10 MIN) ---
+    if c["adx5"] <= ADX_MAX_REV10:
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 3 and c["en_techo15"]
+                and c["rsi"] >= RSI_REV10_VENTA and c["k"] >= 78 and c["k"] < c["k_prev"]
+                and (c["close"] >= c["bb_up"] or c["h2"] >= c["bb_up"])):
+            conf10 = sum([
+                c["cuerpo1"] >= c["cuerpo2"] * 0.70,
+                c["mecha_sup"] >= c["rango1"] * 0.20,
+                c["rsi"] < c["rsi_prev"],
+            ])
+            if conf10 >= 2:
+                resultados.append(("REV10", "VENTA", conf10, 3, (10,)))
+
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 3 and c["en_piso15"]
+                and c["rsi"] <= RSI_REV10_COMPRA and c["k"] <= 22 and c["k"] > c["k_prev"]
+                and (c["close"] <= c["bb_low"] or c["l2"] <= c["bb_low"])):
+            conf10 = sum([
+                c["cuerpo1"] >= c["cuerpo2"] * 0.70,
+                c["mecha_inf"] >= c["rango1"] * 0.20,
+                c["rsi"] > c["rsi_prev"],
+            ])
+            if conf10 >= 2:
+                resultados.append(("REV10", "COMPRA", conf10, 3, (10,)))
 
     return resultados
-
-
 # -------------------------------- HORARIO --------------------------------
 def en_ventana(ts=None):
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
@@ -623,10 +659,16 @@ def _enviar(texto):
         {"chat_id": CHAT_ID, "text": texto, "parse_mode": "HTML"}
     ).encode()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        opener.open(urllib.request.Request(url, data=data), timeout=10).read()
-    except Exception as e:
-        print("Error Telegram:", e)
+    for intento in range(3):
+        try:
+            req = urllib.request.Request(url, data=data, headers={"Connection": "close"})
+            opener.open(req, timeout=10).read()
+            return
+        except Exception as e:
+            if intento == 2:
+                print("Error Telegram tras 3 intentos:", e)
+            else:
+                time.sleep(1.0)
 
 
 async def enviar(texto):
@@ -636,7 +678,7 @@ async def enviar(texto):
 
 # ---------------- ESTADO, BLOQUEOS CRUZADOS Y DEDUPLICACION ----------------
 estado = {p: {"ultimo": 0.0, "activo": False} for p in PARES}
-divisas_bloqueadas = {}           # {"USD": timestamp_desbloqueo, ...}
+divisas_bloqueadas = {}
 
 
 def monedas_de(par):
@@ -646,11 +688,7 @@ def monedas_de(par):
 def par_desbloqueado(par):
     ahora = time.time()
     m1, m2 = monedas_de(par)
-    if divisas_bloqueadas.get(m1, 0.0) > ahora:
-        return False
-    if divisas_bloqueadas.get(m2, 0.0) > ahora:
-        return False
-    return True
+    return divisas_bloqueadas.get(m1, 0.0) <= ahora and divisas_bloqueadas.get(m2, 0.0) <= ahora
 
 
 def bloquear_divisas_par(par):
@@ -764,7 +802,7 @@ async def reportar_lote(minutos):
         f"Por PTS: {resumen_pts}\n"
         f"Por Horario: {resumen_fr}"
     )
-    encabezado = "INICIO       FIN         PAR     DIR ESTR PTS RES CTL RSI  ADX\n"
+    encabezado = "INICIO       FIN         PAR     DIR ESTR  PTS RES CTL RSI  ADX\n"
     filas = [html.escape(f) for f in lt["filas"]]
     tercio = max(1, (len(filas) + 2) // 3)
     for trozo in (filas[:tercio], filas[tercio:2*tercio], filas[2*tercio:]):
@@ -809,7 +847,7 @@ async def auditar(api, par, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rs
                     lt["ctl_g" if res_ctl == "WIN" else "ctl_p"] += 1
                 lt["filas"].append(
                     f"{hora(ts_ent)} {hora(time.time())} {par:<7} "
-                    f"{direc[:3]} {modo:<4} {pts_txt:<3} {res} {res_ctl} {rsi_v:4.1f} {adx_v:4.1f}"
+                    f"{direc[:3]} {modo:<5} {pts_txt:<3} {res} {res_ctl} {rsi_v:4.1f} {adx_v:4.1f}"
                 )
                 guardar_estado()
 
@@ -886,7 +924,6 @@ async def main():
         )
         return
 
-    # Carga paralela de 200 velas M5 + M1 y arranque de streams
     await asyncio.gather(*(descargar_historial_inicial(api, p) for p in PARES))
     asyncio.create_task(tarea_actualizar_payouts(api))
     for p in PARES:
@@ -895,8 +932,9 @@ async def main():
 
     activos_ok = len(PARES) - len(activos_invalidos)
     await enviar(
-        f"🤖 <b>Bot OTC v4 activo (24h | Muros M5 200 velas)</b>: {activos_ok}/{len(PARES)} divisas\n"
-        f"• Payout mín: {PAYOUT_MIN}% | REV 5 min (ADX &lt;= {ADX_MAX_REV}, noche 3/3, dia &gt;= 2/3)\n"
+        f"🤖 <b>Bot OTC v5 activo (24h | M5 + M15 + Fade)</b>: {activos_ok}/{len(PARES)} divisas\n"
+        f"• Payout mín: {PAYOUT_MIN}% | 2m: FADE (5-6/8) | 3m: TEND (7-8/8)\n"
+        f"• 5m: REV5 en muro M5 | 10m: REV10 en muro macro M15\n"
         f"• Bloqueo cruzado 15m tras LOS | Máx {MAX_ALERTAS_MIN} señal/min"
     )
 
@@ -914,7 +952,6 @@ async def main():
             seg = int(ahora) % 60
             minuto = int(ahora) // 60
 
-            # Disparo inmediato entre segundos 02 y 05 al cierre de vela M1
             if (2 <= seg <= 5 and ("ent", minuto) not in hechos
                     and en_ventana(ahora - 5)):
                 hechos.add(("ent", minuto))
@@ -926,10 +963,13 @@ async def main():
                     estado[par]["activo"] = True
                     t_str = " y ".join(str(t) for t in tiempos_op)
                     pts_txt = f"{pts}/{max_pts}"
-                    if modo == "TEND":
-                        icono = "🟢 ENTRAR COMPRA [TENDENCIA]" if direc == "COMPRA" else "🔴 ENTRAR VENTA [TENDENCIA]"
-                    else:
-                        icono = "🔄 ENTRAR COMPRA [REBOTE M5]" if direc == "COMPRA" else "🔄 ENTRAR VENTA [REBOTE M5]"
+                    etiquetas = {
+                        "TEND": "🟢 ENTRAR COMPRA [TEND 3M]" if direc == "COMPRA" else "🔴 ENTRAR VENTA [TEND 3M]",
+                        "FADE": "⚡ ENTRAR COMPRA [FADE 2M]" if direc == "COMPRA" else "⚡ ENTRAR VENTA [FADE 2M]",
+                        "REV5": "🔄 ENTRAR COMPRA [REBOTE M5]" if direc == "COMPRA" else "🔄 ENTRAR VENTA [REBOTE M5]",
+                        "REV10": "🏛️ ENTRAR COMPRA [REBOTE M15]" if direc == "COMPRA" else "🏛️ ENTRAR VENTA [REBOTE M15]",
+                    }
+                    icono = etiquetas.get(modo, direc)
 
                     await enviar(
                         f"{icono}\n{par} OTC ({pts_txt}) | Payout: {pay}% | Tiempo: {t_str} min\n"
