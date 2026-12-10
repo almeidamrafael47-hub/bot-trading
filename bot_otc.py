@@ -1,12 +1,12 @@
 """
-Bot de alertas OTC (Pocket Option) -> Telegram [v5_m5_m15_fade]
+Bot de alertas y ejecucion DEMO en Pocket Option -> Telegram [v6_demo_otc_normales]
 
+- Divisas OTC (24h) + Divisas Normales (solo de 17:00 a 20:00 Perth)
 - Payout minimo >= 85% en tiempo real
-- FADE (2 min): invierte senales debiles de tendencia (5/8 o 6/8 pts)
-- TEND (3 min): entra a favor solo en tendencias fuertes (7/8 u 8/8 pts)
-- REV5 (5 min): rebote en muros reales de M5 (200 velas, zona 0.30 ATR)
-- REV10 (10 min): rebote macro en muros reales de M15 (100 velas = 25h) + RSI (72/28) + Estocastico extremo
-- Congelamiento cruzado de 15 min por moneda al perder + 3 reintentos Telegram + ID unico
+- FADE (2 min): ADX <= 55 + freno real en FADE COMPRA (RSI <= 43 y cuerpo1 <= cuerpo2 * 0.85)
+- TEND (3 min): ADX >= 42 + RSI fresco (50-58 compra / 42-50 venta)
+- REV5 (5 min) y REV10 (10 min): muros reales M5/M15 + RSI extremo (sin exigir Bollinger simultaneo)
+- Ejecucion automatica directa en Cuenta DEMO (con verificacion isDemo y freno de seguridad)
 """
 import asyncio
 import html
@@ -28,33 +28,51 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
-VERSION_ESTRATEGIA = "v5_m5_m15_fade"   # Resetea tablas a 0 al cambiar version
+VERSION_ESTRATEGIA = "v6_demo_otc_normales"   # Resetea tablas a 0 al cambiar version
 
 SSID = (os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID').strip()
 _m = re.search(r"\d{8,12}:[A-Za-z0-9_-]{35}", os.environ.get("TELEGRAM_TOKEN", ""))
 TOKEN = _m.group(0) if _m else "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
 CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 
-PARES = [
-    "CHFJPY", "AUDJPY", "GBPAUD", "USDCHF", "USDCAD", "GBPJPY", "EURJPY",
-    "CADJPY", "EURGBP", "GBPUSD", "AUDCAD", "EURCHF", "GBPCHF", "EURAUD",
-    "EURCAD", "GBPCAD", "NZDJPY", "CADCHF", "NZDCAD", "NZDCHF", "USDJPY",
+# Ejecucion automatica en Cuenta DEMO
+EJECUTAR_DEMO = True              # True = abre operaciones reales en cuenta DEMO; False = solo alertas
+MONTO_DEMO = 1.0                  # Monto en dolares demo por operacion
+SOLO_SI_ES_DEMO = True            # Bloqueo de seguridad: exige "isDemo":1 en el SSID para operar
+MAX_PERDIDAS_SEGUIDAS = 5         # Pausa ordenes automaticas tras 5 perdidas seguidas
+
+PARES_OTC = [
+    "CHFJPY_otc", "AUDJPY_otc", "GBPAUD_otc", "USDCHF_otc", "USDCAD_otc",
+    "GBPJPY_otc", "EURJPY_otc", "CADJPY_otc", "EURGBP_otc", "GBPUSD_otc",
+    "AUDCAD_otc", "EURCHF_otc", "GBPCHF_otc", "EURAUD_otc", "EURCAD_otc",
+    "GBPCAD_otc", "NZDJPY_otc", "CADCHF_otc", "NZDCAD_otc", "NZDCHF_otc",
+    "USDJPY_otc",
 ]
 
+# Divisas normales (mercado real): operan SOLO de 17:00 a 20:00 (5 PM a 8 PM Perth)
+PARES_NORMALES = [
+    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
+    "EURJPY", "GBPJPY", "EURGBP", "AUDJPY", "EURAUD", "EURCAD", "GBPAUD",
+]
+HORA_NORMALES_INI = 17            # 5:00 PM Perth
+HORA_NORMALES_FIN = 20            # 8:00 PM Perth
+
+TODOS_ACTIVOS = PARES_OTC + PARES_NORMALES
+
 TZ = ZoneInfo("Australia/Perth")
-HORA_INICIO = 0                   # 24 horas activo
-HORA_FIN = 24                     # 24 horas activo
+HORA_INICIO = 0                   # 24 horas activo para OTC
+HORA_FIN = 24
 DIAS_ACTIVOS = {0, 1, 2, 3, 4, 5, 6}
 
-TIEMPOS = (2, 3, 5, 10)           # 2m=FADE, 3m=TEND, 5m=REV5(M5), 10m=REV10(M15)
+TIEMPOS = (2, 3, 5, 10)
 PAYOUT_MIN = 85                   # Payout minimo requerido (>= 85%)
-MAX_ALERTAS_MIN = 1               # Maximo 1 alerta por minuto
-COOLDOWN_WIN_SEG = 180            # 3 min de descanso por par tras ganar
+MAX_ALERTAS_MIN = 1               # Maximo 1 entrada por minuto
+COOLDOWN_WIN_SEG = 180            # 3 min de descanso por activo tras ganar
 BLOQUEO_DIVISA_SEG = 900          # 15 min de congelamiento por moneda tras perder
 
-HISTORIAL_M1_SEG = 3600           # 1 hora M1 inicial
-HISTORIAL_M5_SEG = 60000          # 200 velas M5 (~16.6h)
-HISTORIAL_M15_SEG = 90000         # 100 velas M15 (25h)
+HISTORIAL_M1_SEG = 3600
+HISTORIAL_M5_SEG = 60000
+HISTORIAL_M15_SEG = 90000
 MAX_VELAS_M1 = 120
 MAX_VELAS_M5 = 220
 MAX_VELAS_M15 = 120
@@ -69,23 +87,21 @@ RSI_VENTA = (33.0, 50.0)
 ADX_MIN_TEND = 30.0
 
 # Filtros Reversion M5 (5 min)
-RSI_REV5_VENTA = 68.0
-RSI_REV5_COMPRA = 32.0
+RSI_REV5_VENTA = 67.0
+RSI_REV5_COMPRA = 33.0
 ADX_MAX_REV5 = 55.0
 
 # Filtros Reversion Macro M15 (10 min)
-RSI_REV10_VENTA = 72.0
-RSI_REV10_COMPRA = 28.0
-ADX_MAX_REV10 = 50.0
+RSI_REV10_VENTA = 68.0
+RSI_REV10_COMPRA = 32.0
+ADX_MAX_REV10 = 52.0
 
 EN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 MAX_RUN_SEG = 21300
 
-
 # ------------------------------ INDICADORES ------------------------------
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
-
 
 def rsi(close, n=14):
     d = close.diff()
@@ -96,11 +112,9 @@ def rsi(close, n=14):
     rs = ru / rd.replace(0, np.nan)
     return 100 - 100 / (1 + rs)
 
-
 def macd_hist(close):
     m = ema(close, 12) - ema(close, 26)
     return m - ema(m, 9)
-
 
 def stoch(h, l, c, k=14, smooth=3, d=3):
     ll = l.rolling(k).min()
@@ -109,18 +123,15 @@ def stoch(h, l, c, k=14, smooth=3, d=3):
     kk = raw.rolling(smooth).mean()
     return kk, kk.rolling(d).mean()
 
-
 def cci(h, l, c, n=20):
     tp = (h + l + c) / 3
     sma = tp.rolling(n).mean()
     md = tp.rolling(n).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
     return (tp - sma) / (0.015 * md.replace(0, np.nan))
 
-
 def atr_serie(h, l, c, n=14):
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     return tr.ewm(alpha=1 / n, adjust=False).mean()
-
 
 def adx_serie(h, l, c, n=7):
     up = h.diff()
@@ -134,55 +145,61 @@ def adx_serie(h, l, c, n=7):
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
     return dx.ewm(alpha=1 / n, adjust=False).mean()
 
-
 def bollinger(close, n=20, k=2.0):
     mid = close.rolling(n).mean()
     std = close.rolling(n).std()
     return mid + k * std, mid, mid - k * std
 
-
 # ---------------------- CACHE DE PAYOUTS Y ACTIVO ------------------------
 activos_invalidos = set()
 payouts_cache = {}
 
+def es_normal(activo):
+    return not activo.endswith("_otc")
 
-async def consultar_payout_par(api, par):
+def horario_activo_ok(activo, dt_perth):
+    if es_normal(activo):
+        return dt_perth.weekday() < 5 and (HORA_NORMALES_INI <= dt_perth.hour < HORA_NORMALES_FIN)
+    return True
+
+async def consultar_payout_activo(api, activo):
     for nombre_metodo in ("payout", "get_payout"):
         fn = getattr(api, nombre_metodo, None)
         if fn is not None:
-            val = await asyncio.wait_for(fn(f"{par}_otc"), 10)
+            val = await asyncio.wait_for(fn(activo), 10)
             if isinstance(val, dict):
                 val = val.get("payout") or val.get("profit") or val.get("value")
             if val is not None:
                 return int(float(val))
     return None
 
-
 async def tarea_actualizar_payouts(api):
     while True:
         try:
-            for par in PARES:
-                if par in activos_invalidos:
+            dt_perth = datetime.now(TZ)
+            for activo in TODOS_ACTIVOS:
+                if activo in activos_invalidos:
+                    continue
+                if es_normal(activo) and not horario_activo_ok(activo, dt_perth):
                     continue
                 try:
-                    p_val = await consultar_payout_par(api, par)
+                    p_val = await consultar_payout_activo(api, activo)
                     if p_val is not None:
-                        payouts_cache[par] = p_val
+                        payouts_cache[activo] = p_val
                 except Exception as e:
                     if "Invalid asset" in str(e):
-                        activos_invalidos.add(par)
+                        activos_invalidos.add(activo)
                 await asyncio.sleep(0.2)
         except Exception as e:
             print("Error actualizando cache de payouts:", e)
         await asyncio.sleep(60)
 # -------------------- TECHOS Y PISOS REALES (M5 Y M15) -------------------
-velas_m1 = {p: {} for p in PARES}
-velas_m5 = {p: {} for p in PARES}
-velas_m15 = {p: {} for p in PARES}
+velas_m1 = {a: {} for a in TODOS_ACTIVOS}
+velas_m5 = {a: {} for a in TODOS_ACTIVOS}
+velas_m15 = {a: {} for a in TODOS_ACTIVOS}
 
-sr_m5_cache = {p: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for p in PARES}
-sr_m15_cache = {p: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for p in PARES}
-
+sr_m5_cache = {a: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for a in TODOS_ACTIVOS}
+sr_m15_cache = {a: {"ultimo": 0, "techos": [], "pisos": [], "atr": 0.0} for a in TODOS_ACTIVOS}
 
 def a_df(velas):
     df = pd.DataFrame(velas)
@@ -190,8 +207,7 @@ def a_df(velas):
     df = df.drop_duplicates("time").sort_values("time").set_index("dt")
     return df[["time", "open", "high", "low", "close"]].astype(float)
 
-
-def recalcular_muros(bucket, cache_dict, par, periodo_seg, max_velas, sep_velas):
+def recalcular_muros(bucket, cache_dict, activo, periodo_seg, max_velas, sep_velas):
     if len(bucket) < 25:
         return
     ts_actual = int(time.time()) // periodo_seg * periodo_seg
@@ -200,7 +216,7 @@ def recalcular_muros(bucket, cache_dict, par, periodo_seg, max_velas, sep_velas)
         return
 
     ultimo_ts = cerradas[-1]["time"]
-    if cache_dict[par]["ultimo"] == ultimo_ts:
+    if cache_dict[activo]["ultimo"] == ultimo_ts:
         return
 
     df = a_df(cerradas)
@@ -253,16 +269,15 @@ def recalcular_muros(bucket, cache_dict, par, periodo_seg, max_velas, sep_velas)
                 validos.append(m)
         return validos
 
-    cache_dict[par] = {
+    cache_dict[activo] = {
         "ultimo": ultimo_ts,
         "techos": construir_muros(picos, es_techo=True),
         "pisos": construir_muros(valles, es_techo=False),
         "atr": atr_val,
     }
 
-
-def consultar_muro(cache_dict, par, precio, mult_zona):
-    info = cache_dict[par]
+def consultar_muro(cache_dict, activo, precio, mult_zona):
+    info = cache_dict[activo]
     atr_val = info["atr"]
     if atr_val <= 0:
         return False, False, 999.0, 999.0
@@ -281,64 +296,62 @@ def consultar_muro(cache_dict, par, precio, mult_zona):
     dist_piso_atr = ((precio - max(pisos_abajo)) / atr_val) if pisos_abajo else 999.0
     return en_piso, en_techo, dist_piso_atr, dist_techo_atr
 
-
 # ------------------------------- DATOS -----------------------------------
-async def descargar_historial_inicial(api, par):
-    if par in activos_invalidos:
+async def descargar_historial_inicial(api, activo):
+    if activo in activos_invalidos:
         return
     try:
-        v15 = await asyncio.wait_for(api.get_candles(f"{par}_otc", 900, HISTORIAL_M15_SEG), 25)
+        v15 = await asyncio.wait_for(api.get_candles(activo, 900, HISTORIAL_M15_SEG), 25)
         df15 = a_df(v15)
         if not df15.empty:
             for _, row in df15.tail(MAX_VELAS_M15).iterrows():
                 t15 = int(row["time"])
-                velas_m15[par][t15] = {
+                velas_m15[activo][t15] = {
                     "time": t15, "open": row["open"], "high": row["high"],
                     "low": row["low"], "close": row["close"],
                 }
-            recalcular_muros(velas_m15[par], sr_m15_cache, par, 900, MAX_VELAS_M15, sep_velas=6)
+            recalcular_muros(velas_m15[activo], sr_m15_cache, activo, 900, MAX_VELAS_M15, sep_velas=6)
     except Exception as e:
         if "Invalid asset" in str(e):
-            activos_invalidos.add(par)
+            activos_invalidos.add(activo)
             return
 
     try:
-        v5 = await asyncio.wait_for(api.get_candles(f"{par}_otc", 300, HISTORIAL_M5_SEG), 25)
+        v5 = await asyncio.wait_for(api.get_candles(activo, 300, HISTORIAL_M5_SEG), 25)
         df5 = a_df(v5)
         if not df5.empty:
             for _, row in df5.tail(MAX_VELAS_M5).iterrows():
                 t5 = int(row["time"])
-                velas_m5[par][t5] = {
+                velas_m5[activo][t5] = {
                     "time": t5, "open": row["open"], "high": row["high"],
                     "low": row["low"], "close": row["close"],
                 }
-            recalcular_muros(velas_m5[par], sr_m5_cache, par, 300, MAX_VELAS_M5, sep_velas=8)
+            recalcular_muros(velas_m5[activo], sr_m5_cache, activo, 300, MAX_VELAS_M5, sep_velas=8)
     except Exception as e:
         if "Invalid asset" in str(e):
-            activos_invalidos.add(par)
+            activos_invalidos.add(activo)
             return
 
     try:
-        v1 = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, HISTORIAL_M1_SEG), 20)
+        v1 = await asyncio.wait_for(api.get_candles(activo, 60, HISTORIAL_M1_SEG), 20)
         df1 = a_df(v1)
         if not df1.empty and (time.time() - df1["time"].iloc[-1] <= 150):
             for _, row in df1.tail(MAX_VELAS_M1).iterrows():
                 t1 = int(row["time"])
-                velas_m1[par][t1] = {
+                velas_m1[activo][t1] = {
                     "time": t1, "open": row["open"], "high": row["high"],
                     "low": row["low"], "close": row["close"],
                 }
     except Exception as e:
         if "Invalid asset" in str(e):
-            activos_invalidos.add(par)
+            activos_invalidos.add(activo)
 
-
-async def escuchar_par(api, par):
+async def escuchar_activo(api, activo):
     while True:
-        if par in activos_invalidos:
+        if activo in activos_invalidos:
             return
         try:
-            stream = await api.subscribe_symbol(f"{par}_otc")
+            stream = await api.subscribe_symbol(activo)
             async for tick in stream:
                 precio = float(tick.get("price") or tick.get("close") or tick.get("value"))
                 ts = float(tick.get("time") or tick.get("timestamp") or time.time())
@@ -346,7 +359,7 @@ async def escuchar_par(api, par):
                     ts /= 1000.0
 
                 m1 = int(ts) // 60 * 60
-                b1 = velas_m1[par]
+                b1 = velas_m1[activo]
                 if m1 not in b1:
                     b1[m1] = {"time": m1, "open": precio, "high": precio, "low": precio, "close": precio}
                     if len(b1) > MAX_VELAS_M1:
@@ -359,13 +372,13 @@ async def escuchar_par(api, par):
                     v["close"] = precio
 
                 m5 = int(ts) // 300 * 300
-                b5 = velas_m5[par]
+                b5 = velas_m5[activo]
                 if m5 not in b5:
                     b5[m5] = {"time": m5, "open": precio, "high": precio, "low": precio, "close": precio}
                     if len(b5) > MAX_VELAS_M5:
                         for viejo in sorted(b5.keys())[:-MAX_VELAS_M5]:
                             del b5[viejo]
-                    recalcular_muros(b5, sr_m5_cache, par, 300, MAX_VELAS_M5, sep_velas=8)
+                    recalcular_muros(b5, sr_m5_cache, activo, 300, MAX_VELAS_M5, sep_velas=8)
                 else:
                     v5 = b5[m5]
                     v5["high"] = max(v5["high"], precio)
@@ -373,13 +386,13 @@ async def escuchar_par(api, par):
                     v5["close"] = precio
 
                 m15 = int(ts) // 900 * 900
-                b15 = velas_m15[par]
+                b15 = velas_m15[activo]
                 if m15 not in b15:
                     b15[m15] = {"time": m15, "open": precio, "high": precio, "low": precio, "close": precio}
                     if len(b15) > MAX_VELAS_M15:
                         for viejo in sorted(b15.keys())[:-MAX_VELAS_M15]:
                             del b15[viejo]
-                    recalcular_muros(b15, sr_m15_cache, par, 900, MAX_VELAS_M15, sep_velas=6)
+                    recalcular_muros(b15, sr_m15_cache, activo, 900, MAX_VELAS_M15, sep_velas=6)
                 else:
                     v15 = b15[m15]
                     v15["high"] = max(v15["high"], precio)
@@ -387,40 +400,36 @@ async def escuchar_par(api, par):
                     v15["close"] = precio
         except Exception as e:
             if "Invalid asset" in str(e):
-                activos_invalidos.add(par)
+                activos_invalidos.add(activo)
                 return
             await asyncio.sleep(3)
 
-
-def obtener_df_m1(par, cerradas):
-    bucket = velas_m1[par]
+def obtener_df_m1(activo, cerradas):
+    bucket = velas_m1[activo]
     if not bucket:
         return pd.DataFrame()
     df = a_df(list(bucket.values()))
     minuto = int(time.time()) // 60 * 60
     return df[df["time"] < minuto] if cerradas else df[df["time"] <= minuto]
 
-
-def obtener_df_m5_cerradas(par):
-    bucket = velas_m5[par]
+def obtener_df_m5_cerradas(activo):
+    bucket = velas_m5[activo]
     if not bucket:
         return pd.DataFrame()
     df = a_df(list(bucket.values()))
     m5_actual = int(time.time()) // 300 * 300
     return df[df["time"] < m5_actual]
 
-
-async def precio_actual(api, par):
-    bucket = velas_m1[par]
+async def precio_actual(api, activo):
+    bucket = velas_m1[activo]
     if bucket:
         ultimo_m = max(bucket.keys())
         if time.time() - ultimo_m <= 75:
             return float(bucket[ultimo_m]["close"])
-    v = await asyncio.wait_for(api.get_candles(f"{par}_otc", 60, 180), 20)
+    v = await asyncio.wait_for(api.get_candles(activo, 60, 180), 20)
     return float(a_df(v)["close"].iloc[-1])
 
-
-def calcular(par, df1, df5):
+def calcular(activo, df1, df5):
     if len(df1) < 30 or len(df5) < 15:
         return None
 
@@ -475,8 +484,8 @@ def calcular(par, df1, df5):
         else:
             break
 
-    en_piso5, en_techo5, dist_piso5, dist_techo5 = consultar_muro(sr_m5_cache, par, c1, mult_zona=0.30)
-    en_piso15, en_techo15, _, _ = consultar_muro(sr_m15_cache, par, c1, mult_zona=0.35)
+    en_piso5, en_techo5, dist_piso5, dist_techo5 = consultar_muro(sr_m5_cache, activo, c1, mult_zona=0.30)
+    en_piso15, en_techo15, _, _ = consultar_muro(sr_m15_cache, activo, c1, mult_zona=0.35)
     rsi_s = rsi(c)
     sin_vela_gigante = cuerpo1 <= cuerpo_prom * 1.9
 
@@ -514,12 +523,11 @@ def calcular(par, df1, df5):
         return None
     return out
 
-
 def evaluar(c, hora_perth):
     resultados = []
 
-    # --- 1. TENDENCIA (7-8/8 -> 3 MIN A FAVOR) Y FADE (5-6/8 -> 2 MIN EN CONTRA) ---
-    adx_tend_ok = (c["adx5"] >= ADX_MIN_TEND) and (c["adx5"] >= c["adx5_prev"])
+    # --- 1. FADE 2M BLINDADO (ADX <= 55) Y TEND 3M CORREGIDO (ADX >= 42 + RSI FRESCO) ---
+    adx_base_ok = (c["adx5"] >= ADX_MIN_TEND) and (c["adx5"] >= c["adx5_prev"])
     rsi_comp_ok = RSI_COMPRA[0] <= c["rsi"] <= RSI_COMPRA[1]
     rsi_vent_ok = RSI_VENTA[0] <= c["rsi"] <= RSI_VENTA[1]
 
@@ -538,7 +546,7 @@ def evaluar(c, hora_perth):
         and c["close"] > c["bb_low"]
     )
 
-    if adx_tend_ok and rsi_comp_ok and vela_comp_ok:
+    if adx_base_ok and rsi_comp_ok and vela_comp_ok:
         pts_c = sum([
             c["close"] > c["ema9"] > c["ema21"],
             rsi_comp_ok,
@@ -546,15 +554,15 @@ def evaluar(c, hora_perth):
             c["k"] > c["d"] and 35 <= c["k"] <= 75,
             60 <= c["cci"] <= 130,
             vela_comp_ok,
-            adx_tend_ok,
+            adx_base_ok,
             c["close"] > c["ema10_5m"],
         ])
-        if pts_c >= 7:
+        if pts_c >= 7 and c["adx5"] >= 42.0 and 50.0 <= c["rsi"] <= 58.0:
             resultados.append(("TEND", "COMPRA", pts_c, 8, (3,)))
-        elif 5 <= pts_c <= 6:
+        elif 5 <= pts_c <= 6 and c["adx5"] <= 55.0:
             resultados.append(("FADE", "VENTA", pts_c, 8, (2,)))
 
-    if adx_tend_ok and rsi_vent_ok and vela_vent_ok:
+    if adx_base_ok and rsi_vent_ok and vela_vent_ok:
         pts_v = sum([
             c["close"] < c["ema9"] < c["ema21"],
             rsi_vent_ok,
@@ -562,60 +570,56 @@ def evaluar(c, hora_perth):
             c["k"] < c["d"] and 25 <= c["k"] <= 65,
             -130 <= c["cci"] <= -60,
             vela_vent_ok,
-            adx_tend_ok,
+            adx_base_ok,
             c["close"] < c["ema10_5m"],
         ])
-        if pts_v >= 7:
+        if pts_v >= 7 and c["adx5"] >= 42.0 and 42.0 <= c["rsi"] <= 50.0:
             resultados.append(("TEND", "VENTA", pts_v, 8, (3,)))
-        elif 5 <= pts_v <= 6:
+        elif 5 <= pts_v <= 6 and c["adx5"] <= 55.0 and c["rsi"] <= 43.0 and c["cuerpo1"] <= c["cuerpo2"] * 0.85:
             resultados.append(("FADE", "COMPRA", pts_v, 8, (2,)))
 
-    # --- 2. REVERSION M5 (5 MIN) ---
+    # --- 2. REVERSION M5 DESTRABADA (5 MIN — MURO M5 + RSI 67/33) ---
     if c["adx5"] <= ADX_MAX_REV5:
         pts_min_rev5 = 3 if (18 <= hora_perth < 24) else 2
 
         if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and c["en_techo5"]
-                and (c["rsi"] >= RSI_REV5_VENTA or c["rsi_prev"] >= RSI_REV5_VENTA)
-                and (c["close"] >= c["bb_up"] or c["h2"] >= c["bb_up"])):
+                and (c["rsi"] >= RSI_REV5_VENTA or c["rsi_prev"] >= RSI_REV5_VENTA)):
             conf = sum([
-                c["cuerpo1"] >= c["cuerpo2"] * 0.65,
-                c["mecha_sup"] >= c["rango1"] * 0.20,
+                c["cuerpo1"] >= c["cuerpo2"] * 0.60,
+                c["mecha_sup"] >= c["rango1"] * 0.18,
                 c["rsi"] < c["rsi_prev"],
             ])
             if conf >= pts_min_rev5:
                 resultados.append(("REV5", "VENTA", conf, 3, (5,)))
 
         if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and c["en_piso5"]
-                and (c["rsi"] <= RSI_REV5_COMPRA or c["rsi_prev"] <= RSI_REV5_COMPRA)
-                and (c["close"] <= c["bb_low"] or c["l2"] <= c["bb_low"])):
+                and (c["rsi"] <= RSI_REV5_COMPRA or c["rsi_prev"] <= RSI_REV5_COMPRA)):
             conf = sum([
-                c["cuerpo1"] >= c["cuerpo2"] * 0.65,
-                c["mecha_inf"] >= c["rango1"] * 0.20,
+                c["cuerpo1"] >= c["cuerpo2"] * 0.60,
+                c["mecha_inf"] >= c["rango1"] * 0.18,
                 c["rsi"] > c["rsi_prev"],
             ])
             if conf >= pts_min_rev5:
                 resultados.append(("REV5", "COMPRA", conf, 3, (5,)))
 
-    # --- 3. REVERSION MACRO M15 (10 MIN) ---
+    # --- 3. REVERSION MACRO M15 DESTRABADA (10 MIN — MURO M15 + RSI 68/32) ---
     if c["adx5"] <= ADX_MAX_REV10:
-        if (c["close"] < c["open"] and c["prev_verdes"] >= 3 and c["en_techo15"]
-                and c["rsi"] >= RSI_REV10_VENTA and c["k"] >= 78 and c["k"] < c["k_prev"]
-                and (c["close"] >= c["bb_up"] or c["h2"] >= c["bb_up"])):
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and c["en_techo15"]
+                and (c["rsi"] >= RSI_REV10_VENTA or c["rsi_prev"] >= RSI_REV10_VENTA)):
             conf10 = sum([
-                c["cuerpo1"] >= c["cuerpo2"] * 0.70,
-                c["mecha_sup"] >= c["rango1"] * 0.20,
-                c["rsi"] < c["rsi_prev"],
+                c["cuerpo1"] >= c["cuerpo2"] * 0.60,
+                c["mecha_sup"] >= c["rango1"] * 0.18,
+                c["k"] >= 70 and c["k"] < c["k_prev"],
             ])
             if conf10 >= 2:
                 resultados.append(("REV10", "VENTA", conf10, 3, (10,)))
 
-        if (c["close"] > c["open"] and c["prev_rojas"] >= 3 and c["en_piso15"]
-                and c["rsi"] <= RSI_REV10_COMPRA and c["k"] <= 22 and c["k"] > c["k_prev"]
-                and (c["close"] <= c["bb_low"] or c["l2"] <= c["bb_low"])):
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and c["en_piso15"]
+                and (c["rsi"] <= RSI_REV10_COMPRA or c["rsi_prev"] <= RSI_REV10_COMPRA)):
             conf10 = sum([
-                c["cuerpo1"] >= c["cuerpo2"] * 0.70,
-                c["mecha_inf"] >= c["rango1"] * 0.20,
-                c["rsi"] > c["rsi_prev"],
+                c["cuerpo1"] >= c["cuerpo2"] * 0.60,
+                c["mecha_inf"] >= c["rango1"] * 0.18,
+                c["k"] <= 30 and c["k"] > c["k_prev"],
             ])
             if conf10 >= 2:
                 resultados.append(("REV10", "COMPRA", conf10, 3, (10,)))
@@ -626,13 +630,11 @@ def en_ventana(ts=None):
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
     return dt.weekday() in DIAS_ACTIVOS and HORA_INICIO <= dt.hour < HORA_FIN
 
-
 def ventana_terminada(ts):
     if HORA_INICIO == 0 and HORA_FIN == 24:
         return False
     dt = datetime.fromtimestamp(ts, TZ)
     return dt.hour >= HORA_FIN or dt.weekday() not in DIAS_ACTIVOS
-
 
 def franja_horaria(hora_str):
     try:
@@ -646,7 +648,6 @@ def franja_horaria(hora_str):
         return "18-24h"
     except Exception:
         return "N/A"
-
 
 # ------------------------------- TELEGRAM --------------------------------
 def _enviar(texto):
@@ -670,40 +671,57 @@ def _enviar(texto):
             else:
                 time.sleep(1.0)
 
-
 async def enviar(texto):
     print(texto)
     await asyncio.to_thread(_enviar, texto)
 
+# ---------------- EJECUCION AUTOMATICA EN CUENTA DEMO --------------------
+perdidas_seguidas = 0
+
+def ssid_es_demo():
+    return ('"isDemo":1' in SSID) or ('"isDemo": 1' in SSID)
+
+async def ejecutar_orden_demo(api, activo, direc, minutos):
+    """Abre la operacion real en cuenta DEMO si esta habilitado y seguro."""
+    if not EJECUTAR_DEMO:
+        return "SOLO ALERTA"
+    if SOLO_SI_ES_DEMO and not ssid_es_demo():
+        return "BLOQUEADO (SSID no es Demo)"
+    if perdidas_seguidas >= MAX_PERDIDAS_SEGUIDAS:
+        return f"PAUSADO ({perdidas_seguidas} LOS seguidas)"
+    try:
+        duracion_seg = int(minutos * 60)
+        if direc == "COMPRA":
+            await asyncio.wait_for(api.buy(MONTO_DEMO, activo, duracion_seg), 10)
+        else:
+            await asyncio.wait_for(api.sell(MONTO_DEMO, activo, duracion_seg), 10)
+        return f"DEMO ${MONTO_DEMO:.2f} EJECUTADA"
+    except Exception as e:
+        return f"ERROR DEMO: {str(e)[:50]}"
 
 # ---------------- ESTADO, BLOQUEOS CRUZADOS Y DEDUPLICACION ----------------
-estado = {p: {"ultimo": 0.0, "activo": False} for p in PARES}
+estado = {a: {"ultimo": 0.0, "activo": False} for a in TODOS_ACTIVOS}
 divisas_bloqueadas = {}
 
+def monedas_de(activo):
+    base = activo.replace("_otc", "")
+    return (base[:3], base[3:])
 
-def monedas_de(par):
-    return (par[:3], par[3:])
-
-
-def par_desbloqueado(par):
+def activo_desbloqueado(activo):
     ahora = time.time()
-    m1, m2 = monedas_de(par)
+    m1, m2 = monedas_de(activo)
     return divisas_bloqueadas.get(m1, 0.0) <= ahora and divisas_bloqueadas.get(m2, 0.0) <= ahora
 
-
-def bloquear_divisas_par(par):
+def bloquear_divisas_activo(activo):
     hasta = time.time() + BLOQUEO_DIVISA_SEG
-    m1, m2 = monedas_de(par)
+    m1, m2 = monedas_de(activo)
     divisas_bloqueadas[m1] = max(divisas_bloqueadas.get(m1, 0.0), hasta)
     divisas_bloqueadas[m2] = max(divisas_bloqueadas.get(m2, 0.0), hasta)
-
 
 def lote_vacio():
     return {"g": 0, "p": 0, "ctl_g": 0, "ctl_p": 0, "ids": [], "filas": []}
 
-
 lotes = {t: lote_vacio() for t in TIEMPOS}
-
 
 def guardar_estado():
     try:
@@ -714,7 +732,6 @@ def guardar_estado():
             json.dump(payload, f)
     except Exception as e:
         print("No se pudo guardar el estado:", e)
-
 
 def cargar_estado():
     try:
@@ -743,15 +760,12 @@ def cargar_estado():
     except Exception as e:
         print("No se pudo leer el estado:", e)
 
-
 # ------------------------------ AUDITORIA --------------------------------
 def hora(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%d/%m %H:%M:%S")
 
-
-def pip_de(par):
-    return 0.01 if "JPY" in par else 0.0001
-
+def pip_de(activo):
+    return 0.01 if "JPY" in activo else 0.0001
 
 def calcular_z(g, total, p0=0.50):
     if total == 0:
@@ -759,7 +773,6 @@ def calcular_z(g, total, p0=0.50):
     p_hat = g / total
     se = math.sqrt(p0 * (1 - p0) / total)
     return (p_hat - p0) / se if se > 0 else 0.0
-
 
 async def reportar_lote(minutos):
     lt = lotes[minutos]
@@ -802,7 +815,7 @@ async def reportar_lote(minutos):
         f"Por PTS: {resumen_pts}\n"
         f"Por Horario: {resumen_fr}"
     )
-    encabezado = "INICIO       FIN         PAR     DIR ESTR  PTS RES CTL RSI  ADX\n"
+    encabezado = "INICIO       FIN         ACTIVO     DIR ESTR  PTS RES CTL RSI  ADX\n"
     filas = [html.escape(f) for f in lt["filas"]]
     tercio = max(1, (len(filas) + 2) // 3)
     for trozo in (filas[:tercio], filas[tercio:2*tercio], filas[2*tercio:]):
@@ -811,17 +824,17 @@ async def reportar_lote(minutos):
     lotes[minutos] = lote_vacio()
     guardar_estado()
 
-
-async def auditar(api, par, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rsi_v, adx_v):
-    pip = pip_de(par)
-    id_op = f"{par}_{ts_ent}"
+async def auditar(api, activo, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rsi_v, adx_v):
+    global perdidas_seguidas
+    pip = pip_de(activo)
+    id_op = f"{activo}_{ts_ent}"
     dir_ctl = "COMPRA" if os.urandom(1)[0] % 2 == 0 else "VENTA"
     try:
         for minutos in tiempos_op:
             espera = ts_ent + minutos * 60 - time.time()
             if espera > 0:
                 await asyncio.sleep(espera)
-            pf = await precio_actual(api, par)
+            pf = await precio_actual(api, activo)
             mov = (pf - precio) / pip * (1 if direc == "COMPRA" else -1)
             mov_ctl = (pf - precio) / pip * (1 if dir_ctl == "COMPRA" else -1)
 
@@ -835,9 +848,11 @@ async def auditar(api, par, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rs
             res_ctl = "WIN" if mov_ctl > 0 else ("LOS" if mov_ctl < 0 else "EMP")
 
             if res == "LOS":
-                bloquear_divisas_par(par)
+                perdidas_seguidas += 1
+                bloquear_divisas_activo(activo)
             elif res == "WIN":
-                estado[par]["ultimo"] = time.time()
+                perdidas_seguidas = 0
+                estado[activo]["ultimo"] = time.time()
 
             lt = lotes[minutos]
             if res != "EMP" and id_op not in lt["ids"]:
@@ -846,7 +861,7 @@ async def auditar(api, par, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rs
                 if res_ctl != "EMP":
                     lt["ctl_g" if res_ctl == "WIN" else "ctl_p"] += 1
                 lt["filas"].append(
-                    f"{hora(ts_ent)} {hora(time.time())} {par:<7} "
+                    f"{hora(ts_ent)} {hora(time.time())} {activo:<10} "
                     f"{direc[:3]} {modo:<5} {pts_txt:<3} {res} {res_ctl} {rsi_v:4.1f} {adx_v:4.1f}"
                 )
                 guardar_estado()
@@ -857,54 +872,52 @@ async def auditar(api, par, modo, direc, pts_txt, tiempos_op, precio, ts_ent, rs
             ctl_pct = 100 * lt["ctl_g"] / ctl_tot if ctl_tot else 0
             extra = " (Divisas congeladas 15m)" if res == "LOS" else ""
             await enviar(
-                f"{icono} {html.escape(par)} {direc} [{modo} {pts_txt}] a {minutos} min: {mov:+.1f} pips{extra}\n"
+                f"{icono} {html.escape(activo)} {direc} [{modo} {pts_txt}] a {minutos} min: {mov:+.1f} pips{extra}\n"
                 f"Acumulado {minutos} min: {lt['g']}/{tot} ({pct:.1f}%) | Azar: {ctl_pct:.1f}%"
             )
             if tot >= LOTE:
                 await reportar_lote(minutos)
     except Exception as e:
-        print(f"Error auditando {par}: {e}")
+        print(f"Error auditando {activo}: {e}")
     finally:
-        estado[par]["activo"] = False
-
+        estado[activo]["activo"] = False
 
 # --------------------------------- BUCLE ---------------------------------
-def disponible(par):
-    if par in activos_invalidos:
+def disponible(activo, dt_perth):
+    if activo in activos_invalidos:
         return False
-    if not par_desbloqueado(par):
+    if not horario_activo_ok(activo, dt_perth):
         return False
-    e = estado[par]
+    if not activo_desbloqueado(activo):
+        return False
+    e = estado[activo]
     return (not e["activo"]) and (time.time() - e["ultimo"] >= COOLDOWN_WIN_SEG)
-
 
 def hay_activos():
     return any(e["activo"] for e in estado.values())
 
-
-async def analizar_todos(cerradas, hora_perth):
-    pares = [p for p in PARES if disponible(p)]
-    if not pares:
+async def analizar_todos(cerradas, dt_perth):
+    activos = [a for a in TODOS_ACTIVOS if disponible(a, dt_perth)]
+    if not activos:
         return []
     senales = []
-    for par in pares:
-        pay = payouts_cache.get(par, 0)
+    for activo in activos:
+        pay = payouts_cache.get(activo, 0)
         if pay < PAYOUT_MIN:
             continue
-        df1 = obtener_df_m1(par, cerradas)
-        df5 = obtener_df_m5_cerradas(par)
+        df1 = obtener_df_m1(activo, cerradas)
+        df5 = obtener_df_m5_cerradas(activo)
         if df1.empty or (time.time() - df1["time"].iloc[-1] > 150):
             continue
-        c = calcular(par, df1, df5)
+        c = calcular(activo, df1, df5)
         if c is None:
             continue
-        for modo, direc, pts, max_pts, tiempos_op in evaluar(c, hora_perth):
+        for modo, direc, pts, max_pts, tiempos_op in evaluar(c, dt_perth.hour):
             ratio = pts / max_pts
-            senales.append((par, modo, direc, pts, max_pts, ratio, tiempos_op, pay, c))
+            senales.append((activo, modo, direc, pts, max_pts, ratio, tiempos_op, pay, c))
 
     senales.sort(key=lambda x: (x[5], x[7]), reverse=True)
     return senales[:MAX_ALERTAS_MIN]
-
 
 async def main():
     if "PEGA_AQUI" in SSID:
@@ -924,18 +937,21 @@ async def main():
         )
         return
 
-    await asyncio.gather(*(descargar_historial_inicial(api, p) for p in PARES))
+    await asyncio.gather(*(descargar_historial_inicial(api, a) for a in TODOS_ACTIVOS))
     asyncio.create_task(tarea_actualizar_payouts(api))
-    for p in PARES:
-        if p not in activos_invalidos:
-            asyncio.create_task(escuchar_par(api, p))
+    for a in TODOS_ACTIVOS:
+        if a not in activos_invalidos:
+            asyncio.create_task(escuchar_activo(api, a))
 
-    activos_ok = len(PARES) - len(activos_invalidos)
+    otc_ok = sum(1 for a in PARES_OTC if a not in activos_invalidos)
+    norm_ok = sum(1 for a in PARES_NORMALES if a not in activos_invalidos)
+    modo_demo_txt = f"DEMO ON (${MONTO_DEMO})" if (EJECUTAR_DEMO and (not SOLO_SI_ES_DEMO or ssid_es_demo())) else "SOLO ALERTAS"
+
     await enviar(
-        f"🤖 <b>Bot OTC v5 activo (24h | M5 + M15 + Fade)</b>: {activos_ok}/{len(PARES)} divisas\n"
-        f"• Payout mín: {PAYOUT_MIN}% | 2m: FADE (5-6/8) | 3m: TEND (7-8/8)\n"
-        f"• 5m: REV5 en muro M5 | 10m: REV10 en muro macro M15\n"
-        f"• Bloqueo cruzado 15m tras LOS | Máx {MAX_ALERTAS_MIN} señal/min"
+        f"🤖 <b>Bot OTC v6 activo ({modo_demo_txt})</b>\n"
+        f"• Activos: {otc_ok} OTC (24h) + {norm_ok} Normales ({HORA_NORMALES_INI}:00-{HORA_NORMALES_FIN}:00 Perth)\n"
+        f"• Payout mín: {PAYOUT_MIN}% | 2m: FADE blindado | 3m: TEND (ADX&gt;=42)\n"
+        f"• 5m: REV5 (M5) | 10m: REV10 (M15) destrabados"
     )
 
     inicio = time.time()
@@ -955,14 +971,16 @@ async def main():
             if (2 <= seg <= 5 and ("ent", minuto) not in hechos
                     and en_ventana(ahora - 5)):
                 hechos.add(("ent", minuto))
-                for par, modo, direc, pts, max_pts, _, tiempos_op, pay, c in await analizar_todos(cerradas=True, hora_perth=dt_perth.hour):
-                    if not disponible(par):
+                for activo, modo, direc, pts, max_pts, _, tiempos_op, pay, c in await analizar_todos(cerradas=True, dt_perth=dt_perth):
+                    if not disponible(activo, dt_perth):
                         continue
                     ts = int(time.time())
-                    estado[par]["ultimo"] = time.time()
-                    estado[par]["activo"] = True
+                    estado[activo]["ultimo"] = time.time()
+                    estado[activo]["activo"] = True
                     t_str = " y ".join(str(t) for t in tiempos_op)
                     pts_txt = f"{pts}/{max_pts}"
+                    estado_demo = await ejecutar_orden_demo(api, activo, direc, tiempos_op[0])
+
                     etiquetas = {
                         "TEND": "🟢 ENTRAR COMPRA [TEND 3M]" if direc == "COMPRA" else "🔴 ENTRAR VENTA [TEND 3M]",
                         "FADE": "⚡ ENTRAR COMPRA [FADE 2M]" if direc == "COMPRA" else "⚡ ENTRAR VENTA [FADE 2M]",
@@ -972,11 +990,12 @@ async def main():
                     icono = etiquetas.get(modo, direc)
 
                     await enviar(
-                        f"{icono}\n{par} OTC ({pts_txt}) | Payout: {pay}% | Tiempo: {t_str} min\n"
-                        f"Precio {c['close']:.5f} | RSI {c['rsi']:.1f} | ADX(5m) {c['adx5']:.1f}"
+                        f"{icono}\n{activo} ({pts_txt}) | Payout: {pay}% | Tiempo: {t_str} min\n"
+                        f"Precio {c['close']:.5f} | RSI {c['rsi']:.1f} | ADX(5m) {c['adx5']:.1f}\n"
+                        f"Orden: <b>{estado_demo}</b>"
                     )
                     asyncio.create_task(
-                        auditar(api, par, modo, direc, pts_txt, tiempos_op, c["close"], ts, c["rsi"], c["adx5"])
+                        auditar(api, activo, modo, direc, pts_txt, tiempos_op, c["close"], ts, c["rsi"], c["adx5"])
                     )
 
             if len(hechos) > 20:
@@ -993,7 +1012,6 @@ async def main():
         for t in TIEMPOS
     )
     await enviar(f"🔚 Sesión terminada (relevo 6h)\n{resumen}")
-
 
 if __name__ == "__main__":
     asyncio.run(main())
