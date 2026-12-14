@@ -1,13 +1,13 @@
 """
-Bot Hibrido OTC (24h) + Mercado Normal (16:00-22:00 Perth) -> Telegram + DEMO [v9_hibrida_2m10s_pips]
+Bot Hibrido OTC (24h) + Mercado Normal (16:00-22:00 Perth) -> Telegram + DEMO [v10_ondas_simetrico]
 
-- FADE 2M DESACTIVADO: entradas directas simetricas (>= 5/8 pts) en COMPRA y VENTA
-- Doble entrada simultanea en TEND2: 2m (120s) y 2m 10s (130s) con tablas separadas
-- Sin limite de perdidas consecutivas (abre todas las ordenes DEMO validas)
-- Sin choques entre estrategias: REV5 (M5), REV10 (M15) y REV15 (M30 + RSI M15) independientes
-- Mercado Normal (7 divisas calibradas, 16:00-22:00 Perth): G1_ORIGINAL + G2_ALLIGATOR/Fractal (2m y 3m)
-- Payout >= 85% obligatorio + congelamiento cruzado 15m tras LOS + rastreo de recuperacion +15m
-- Reporte cada 25 operaciones (LOTE = 25) con columna PIPS y conteo de ganadas <= 2.5 pips
+- Filtro de Estructura de Ondas en TEND2 (2m y 2m 10s):
+  * COMPRA solo si Close(5m) > EMA20(5m) y rompe maximo de 6 velas (evita rebotes muertos)
+  * VENTA solo si Close(5m) < EMA20(5m) y rompe minimo de 6 velas (evita vender retrocesos en subida)
+- Rebotes en Extremos (REV5 5m, REV10 10m, REV15 15m): actuan en el 25% extremo del canal de 60 velas + muro real
+- Rastreo simetrico +15 min: tanto en perdidas (en que minuto recupera) como en ganadas (en que minuto se pierde)
+- Precio de entrada en vivo capturado al ejecutar la orden DEMO (coincidencia exacta con Pocket Option)
+- Mercado Normal (7 divisas calibradas, 16:00-22:00 Perth) + Payout >= 85% + LOTE = 25 con PIPS
 """
 import asyncio
 import html
@@ -29,7 +29,7 @@ from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
-VERSION_ESTRATEGIA = "v9_hibrida_2m10s_pips"  # Resetea tablas a 0 al cambiar version
+VERSION_ESTRATEGIA = "v10_ondas_simetrico"    # Resetea tablas a 0 al cambiar version
 
 SSID = (os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID').strip()
 _m = re.search(r"\d{8,12}:[A-Za-z0-9_-]{35}", os.environ.get("TELEGRAM_TOKEN", ""))
@@ -77,9 +77,9 @@ PAYOUT_MIN = 85                   # Payout minimo requerido (>= 85%)
 MAX_ALERTAS_MIN = 4               # Permite que REV5, REV10, REV15 y TEND2 salgan sin bloquearse entre si
 COOLDOWN_WIN_SEG = 180            # 3 min de descanso por (activo, modo) tras ganar
 BLOQUEO_DIVISA_SEG = 900          # 15 min de congelamiento por moneda tras perder
-MIN_SEGUIMIENTO_LOS = 15          # Minutos extra de rastreo tras cada perdida (LOS)
+MIN_SEGUIMIENTO_POST = 15         # Minutos extra de rastreo tras cada cierre (WIN y LOS)
 
-HISTORIAL_M1_SEG = 18000          # 5 horas M1 inicial (300 velas para EMA50 en M5 de Normales)
+HISTORIAL_M1_SEG = 18000          # 5 horas M1 inicial
 HISTORIAL_M5_SEG = 60000          # 200 velas M5 (~16.6h)
 HISTORIAL_M15_SEG = 90000         # 100 velas M15 (25h)
 HISTORIAL_M30_SEG = 90000         # 50 velas M30 (25h)
@@ -92,10 +92,10 @@ LOTE = 25                         # Reporte de tabla cada 25 operaciones
 ESTADO_ARCH = "estado.json"
 PUNTO_EQUILIBRIO = 52.1
 
-# Filtros OTC Directo Simetrico (2m y 2m 10s — >= 5/8 pts en COMPRA y VENTA)
+# Filtros OTC Directo Simetrico con Estructura de Onda (2m y 2m 10s — >= 5/8 pts)
 RSI_COMPRA_OTC = (50.0, 67.0)
 RSI_VENTA_OTC = (33.0, 50.0)
-ADX_MIN_TEND2 = 30.0
+ADX_MIN_TEND2 = 28.0
 
 # Filtros OTC Reversion M5 (5 min)
 RSI_REV5_VENTA = 67.0
@@ -554,7 +554,7 @@ def evaluar_mercado_normal(activo, df1, df5):
                 act = [nom for nom, ok in crit if ok]
                 if len(act) >= 4:
                     inds = "N_G1+" + ",".join(act)
-                    resultados.append(("NORM", "COMPRA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m, c))
+                    resultados.append(("NORM", "COMPRA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m))
 
         elif baj:
             r0, r1 = cfg["rsi_v"]
@@ -570,7 +570,7 @@ def evaluar_mercado_normal(activo, df1, df5):
                 act = [nom for nom, ok in crit if ok]
                 if len(act) >= 5:
                     inds = "N_G1+" + ",".join(act)
-                    resultados.append(("NORM", "VENTA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m, c))
+                    resultados.append(("NORM", "VENTA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m))
 
     elif cfg["grupo"] == "G2_ALLIGATOR":
         jaw, teeth, lips, f_up, f_down = calcular_alligator_y_fractales(df1)
@@ -597,7 +597,7 @@ def evaluar_mercado_normal(activo, df1, df5):
                 act = [nom for nom, ok in crit if ok]
                 if len(act) >= 5:
                     inds = "N_G2+" + ",".join(act)
-                    resultados.append(("NORM", "COMPRA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m, c))
+                    resultados.append(("NORM", "COMPRA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m))
 
         elif allig_baj and (c5 < ema50_5m):
             r0, r1 = cfg["rsi_v"]
@@ -613,12 +613,12 @@ def evaluar_mercado_normal(activo, df1, df5):
                 act = [nom for nom, ok in crit if ok]
                 if len(act) >= 5:
                     inds = "N_G2+" + ",".join(act)
-                    resultados.append(("NORM", "VENTA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m, c))
+                    resultados.append(("NORM", "VENTA", len(act), 6, (120, 180), inds, rsi_v, adx14_5m))
 
     return resultados
-# -------------------- EVALUACION MERCADO OTC (TEND2, REV5, REV10, REV15) -
+# -------------------- EVALUACION MERCADO OTC (ONDAS + EXTREMOS) ----------
 def calcular_otc(activo, df1, df5, df15):
-    if len(df1) < 30 or len(df5) < 15:
+    if len(df1) < 35 or len(df5) < 22:
         return None
 
     c = df1["close"]
@@ -671,6 +671,25 @@ def calcular_otc(activo, df1, df5, df15):
         else:
             break
 
+    # Canal de 60 velas M1 (0.0 = piso absoluto, 1.0 = techo absoluto)
+    vent60 = min(60, len(df1))
+    max60 = float(h.iloc[-vent60:].max())
+    min60 = float(l.iloc[-vent60:].min())
+    amplitud60 = max(max60 - min60, 1e-9)
+    pos_canal60 = (c1 - min60) / amplitud60
+
+    # Ruptura de estructura inmediata (6 velas previas)
+    max6_prev = float(h.iloc[-7:-1].max())
+    min6_prev = float(l.iloc[-7:-1].min())
+    rompe_arriba = c1 > max6_prev
+    rompe_abajo = c1 < min6_prev
+
+    # Onda macro de 5 minutos (Close 5m vs EMA 20 de 5m)
+    close_5m = float(df5["close"].iloc[-1])
+    ema20_5m = float(ema(df5["close"], 20).iloc[-1])
+    onda_alcista_5m = close_5m > ema20_5m
+    onda_bajista_5m = close_5m < ema20_5m
+
     en_piso5, en_techo5, dist_piso5, dist_techo5 = consultar_muro(sr_m5_cache, activo, c1, mult_zona=0.30)
     en_piso15, en_techo15, _, _ = consultar_muro(sr_m15_cache, activo, c1, mult_zona=0.45)
     en_piso30, en_techo30, _, _ = consultar_muro(sr_m30_cache, activo, c1, mult_zona=0.50)
@@ -691,6 +710,11 @@ def calcular_otc(activo, df1, df5, df15):
         "consec_rojas": consec_rojas,
         "prev_verdes": prev_verdes,
         "prev_rojas": prev_rojas,
+        "pos_canal60": pos_canal60,
+        "rompe_arriba": rompe_arriba,
+        "rompe_abajo": rompe_abajo,
+        "onda_alcista_5m": onda_alcista_5m,
+        "onda_bajista_5m": onda_bajista_5m,
         "en_piso5": en_piso5, "en_techo5": en_techo5,
         "dist_piso5": dist_piso5, "dist_techo5": dist_techo5,
         "en_piso15": en_piso15, "en_techo15": en_techo15,
@@ -720,7 +744,7 @@ def calcular_otc(activo, df1, df5, df15):
 def evaluar_otc(c, hora_perth):
     resultados = []
 
-    # --- 1. DIRECTO SIMETRICO (>= 5/8 PTS -> DOBLE ENTRADA: 2m [120s] Y 2m 10s [130s]) ---
+    # --- 1. CARRIL TENDENCIA (TEND2: 2m y 2m 10s — SOLO A FAVOR DE ONDA + RUPTURA) ---
     adx_base_ok = (c["adx5"] >= ADX_MIN_TEND2) and (c["adx5"] >= c["adx5_prev"])
     rsi_comp_ok = RSI_COMPRA_OTC[0] <= c["rsi"] <= RSI_COMPRA_OTC[1]
     rsi_vent_ok = RSI_VENTA_OTC[0] <= c["rsi"] <= RSI_VENTA_OTC[1]
@@ -740,7 +764,7 @@ def evaluar_otc(c, hora_perth):
         and c["close"] > c["bb_low"]
     )
 
-    if adx_base_ok and rsi_comp_ok and vela_comp_ok:
+    if adx_base_ok and rsi_comp_ok and vela_comp_ok and c["onda_alcista_5m"] and c["rompe_arriba"]:
         crit_c = [
             ("EMA9>21", c["close"] > c["ema9"] > c["ema21"]),
             ("RSI_OK", rsi_comp_ok),
@@ -753,9 +777,9 @@ def evaluar_otc(c, hora_perth):
         ]
         act = [nom for nom, ok in crit_c if ok]
         if len(act) >= 5:
-            resultados.append(("TEND2", "COMPRA", len(act), 8, (120, 130), ",".join(act), c["rsi"], c["adx5"], c["close"]))
+            resultados.append(("TEND2", "COMPRA", len(act), 8, (120, 130), "ONDA_UP+" + ",".join(act), c["rsi"], c["adx5"]))
 
-    if adx_base_ok and rsi_vent_ok and vela_vent_ok:
+    if adx_base_ok and rsi_vent_ok and vela_vent_ok and c["onda_bajista_5m"] and c["rompe_abajo"]:
         crit_v = [
             ("EMA9<21", c["close"] < c["ema9"] < c["ema21"]),
             ("RSI_OK", rsi_vent_ok),
@@ -768,13 +792,16 @@ def evaluar_otc(c, hora_perth):
         ]
         act = [nom for nom, ok in crit_v if ok]
         if len(act) >= 5:
-            resultados.append(("TEND2", "VENTA", len(act), 8, (120, 130), ",".join(act), c["rsi"], c["adx5"], c["close"]))
+            resultados.append(("TEND2", "VENTA", len(act), 8, (120, 130), "ONDA_DN+" + ",".join(act), c["rsi"], c["adx5"]))
 
-    # --- 2. REVERSION M5 (5 MIN = 300s) ---
+    # --- 2. CARRIL EXTREMOS M5 (REV5: 5m — SOLO EN 25% TECHO O 25% PISO DEL CANAL) ---
+    en_zona_techo = c["pos_canal60"] >= 0.75
+    en_zona_piso = c["pos_canal60"] <= 0.25
+
     if c["adx5"] <= ADX_MAX_REV5:
         pts_min_rev5 = 3 if (18 <= hora_perth < 24) else 2
 
-        if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and c["en_techo5"]
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and c["en_techo5"] and en_zona_techo
                 and (c["rsi"] >= RSI_REV5_VENTA or c["rsi_prev"] >= RSI_REV5_VENTA)):
             crit = [
                 ("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60),
@@ -783,9 +810,9 @@ def evaluar_otc(c, hora_perth):
             ]
             act = [nom for nom, ok in crit if ok]
             if len(act) >= pts_min_rev5:
-                resultados.append(("REV5", "VENTA", len(act), 3, (300,), "MURO_M5+" + ",".join(act), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV5", "VENTA", len(act), 3, (300,), "TECHO_M5+" + ",".join(act), c["rsi"], c["adx5"]))
 
-        if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and c["en_piso5"]
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and c["en_piso5"] and en_zona_piso
                 and (c["rsi"] <= RSI_REV5_COMPRA or c["rsi_prev"] <= RSI_REV5_COMPRA)):
             crit = [
                 ("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60),
@@ -794,11 +821,11 @@ def evaluar_otc(c, hora_perth):
             ]
             act = [nom for nom, ok in crit if ok]
             if len(act) >= pts_min_rev5:
-                resultados.append(("REV5", "COMPRA", len(act), 3, (300,), "MURO_M5+" + ",".join(act), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV5", "COMPRA", len(act), 3, (300,), "PISO_M5+" + ",".join(act), c["rsi"], c["adx5"]))
 
-    # --- 3. REVERSION MACRO M15 (10 MIN = 600s — DESTRABADO SIN CHOQUES) ---
+    # --- 3. CARRIL EXTREMOS M15 (REV10: 10m — EN 25% EXTREMO + MURO M15) ---
     if c["adx5"] <= ADX_MAX_REV10:
-        if (c["close"] < c["open"] and c["prev_verdes"] >= 1 and c["en_techo15"]
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 1 and c["en_techo15"] and en_zona_techo
                 and (c["rsi"] >= RSI_REV10_VENTA or c["rsi_prev"] >= RSI_REV10_VENTA)):
             crit10 = [
                 ("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.45),
@@ -807,9 +834,9 @@ def evaluar_otc(c, hora_perth):
             ]
             act10 = [nom for nom, ok in crit10 if ok]
             if len(act10) >= 1:
-                resultados.append(("REV10", "VENTA", len(act10), 3, (600,), "MURO_M15+" + ",".join(act10), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV10", "VENTA", len(act10), 3, (600,), "TECHO_M15+" + ",".join(act10), c["rsi"], c["adx5"]))
 
-        if (c["close"] > c["open"] and c["prev_rojas"] >= 1 and c["en_piso15"]
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 1 and c["en_piso15"] and en_zona_piso
                 and (c["rsi"] <= RSI_REV10_COMPRA or c["rsi_prev"] <= RSI_REV10_COMPRA)):
             crit10 = [
                 ("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.45),
@@ -818,11 +845,11 @@ def evaluar_otc(c, hora_perth):
             ]
             act10 = [nom for nom, ok in crit10 if ok]
             if len(act10) >= 1:
-                resultados.append(("REV10", "COMPRA", len(act10), 3, (600,), "MURO_M15+" + ",".join(act10), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV10", "COMPRA", len(act10), 3, (600,), "PISO_M15+" + ",".join(act10), c["rsi"], c["adx5"]))
 
-    # --- 4. REVERSION MACRO M30 (15 MIN = 900s — 48 VELAS M30 + RSI M15) ---
+    # --- 4. CARRIL EXTREMOS M30 (REV15: 15m — EN 25% EXTREMO + MURO M30 + RSI M15) ---
     if c["adx5"] <= ADX_MAX_REV15:
-        if (c["close"] < c["open"] and c["prev_verdes"] >= 1 and c["en_techo30"]
+        if (c["close"] < c["open"] and c["prev_verdes"] >= 1 and c["en_techo30"] and en_zona_techo
                 and (c["rsi"] >= RSI_REV15_VENTA or c["rsi_prev"] >= RSI_REV15_VENTA)
                 and c["rsi_15m"] >= RSI_M15_VENTA):
             crit15 = [
@@ -832,9 +859,9 @@ def evaluar_otc(c, hora_perth):
             ]
             act15 = [nom for nom, ok in crit15 if ok]
             if len(act15) >= 1:
-                resultados.append(("REV15", "VENTA", len(act15), 3, (900,), "MURO_M30+" + ",".join(act15), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV15", "VENTA", len(act15), 3, (900,), "TECHO_M30+" + ",".join(act15), c["rsi"], c["adx5"]))
 
-        if (c["close"] > c["open"] and c["prev_rojas"] >= 1 and c["en_piso30"]
+        if (c["close"] > c["open"] and c["prev_rojas"] >= 1 and c["en_piso30"] and en_zona_piso
                 and (c["rsi"] <= RSI_REV15_COMPRA or c["rsi_prev"] <= RSI_REV15_COMPRA)
                 and c["rsi_15m"] <= RSI_M15_COMPRA):
             crit15 = [
@@ -844,9 +871,10 @@ def evaluar_otc(c, hora_perth):
             ]
             act15 = [nom for nom, ok in crit15 if ok]
             if len(act15) >= 1:
-                resultados.append(("REV15", "COMPRA", len(act15), 3, (900,), "MURO_M30+" + ",".join(act15), c["rsi"], c["adx5"], c["close"]))
+                resultados.append(("REV15", "COMPRA", len(act15), 3, (900,), "PISO_M30+" + ",".join(act15), c["rsi"], c["adx5"]))
 
     return resultados
+
 # -------------------------------- HORARIO --------------------------------
 def en_ventana(ts=None):
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
@@ -902,11 +930,13 @@ def ssid_es_demo():
     return ('"isDemo":1' in SSID) or ('"isDemo": 1' in SSID)
 
 async def ejecutar_ordenes_demo(api, activo, direc, tiempos_seg):
-    """Abre una o varias operaciones reales en cuenta DEMO (ej. 120s y 130s simultaneas)."""
+    """Abre operaciones reales en cuenta DEMO y devuelve el precio exacto en vivo al ejecutar."""
     if not EJECUTAR_DEMO:
-        return "SOLO ALERTA"
+        precio_vivo = await precio_actual(api, activo)
+        return "SOLO ALERTA", precio_vivo
     if SOLO_SI_ES_DEMO and not ssid_es_demo():
-        return "BLOQUEADO (SSID no es Demo)"
+        precio_vivo = await precio_actual(api, activo)
+        return "BLOQUEADO (SSID no es Demo)", precio_vivo
     resultados_orden = []
     for dur_seg in tiempos_seg:
         etq = fmt_duracion(dur_seg)
@@ -918,7 +948,8 @@ async def ejecutar_ordenes_demo(api, activo, direc, tiempos_seg):
             resultados_orden.append(f"DEMO ${MONTO_DEMO:.2f} OK ({etq})")
         except Exception as e:
             resultados_orden.append(f"ERR {etq}: {str(e)[:35]}")
-    return " | ".join(resultados_orden)
+    precio_vivo = await precio_actual(api, activo)
+    return " | ".join(resultados_orden), precio_vivo
 
 # ---------------- ESTADO, BLOQUEOS CRUZADOS Y DEDUPLICACION ----------------
 estado = {}
@@ -934,7 +965,6 @@ def activo_desbloqueado(activo):
     return divisas_bloqueadas.get(m1, 0.0) <= ahora and divisas_bloqueadas.get(m2, 0.0) <= ahora
 
 def bloquear_divisas_activo(activo):
-    """Congela ambas monedas del par durante 15 minutos (900s) tras perder."""
     hasta = time.time() + BLOQUEO_DIVISA_SEG
     m1, m2 = monedas_de(activo)
     divisas_bloqueadas[m1] = max(divisas_bloqueadas.get(m1, 0.0), hasta)
@@ -982,8 +1012,7 @@ def cargar_estado():
         guardar_estado()
     except Exception as e:
         print("No se pudo leer el estado:", e)
-
-# ------------------------------ AUDITORIA Y RECUPERACION -----------------
+# ------------------------------ AUDITORIA Y RASTREO +15M -----------------
 def hora(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%d/%m %H:%M:%S")
 
@@ -997,25 +1026,41 @@ def calcular_z(g, total, p0=0.50):
     se = math.sqrt(p0 * (1 - p0) / total)
     return (p_hat - p0) / se if se > 0 else 0.0
 
-async def rastrear_recuperacion(api, activo, modo, direc, dur_label, precio_ent, pip):
-    """Vigila el precio hasta +15 min tras una perdida (LOS) para reportar en que minuto habria ganado."""
+async def rastrear_post_cierre(api, activo, modo, direc, dur_label, res_inicial, precio_ent, pip):
+    """
+    Vigila el precio hasta +15 min tras cerrar:
+    - Si cerro en LOS: reporta en que minuto posterior habria ganado.
+    - Si cerro en WIN: reporta en que minuto posterior habria pasado a perderse.
+    """
     try:
-        for extra_min in range(1, MIN_SEGUIMIENTO_LOS + 1):
+        for extra_min in range(1, MIN_SEGUIMIENTO_POST + 1):
             await asyncio.sleep(60)
             pf = await precio_actual(api, activo)
             mov = (pf - precio_ent) / pip * (1 if direc == "COMPRA" else -1)
-            if mov > 0:
+            if res_inicial == "LOS" and mov > 0:
                 await enviar(
-                    f"⏱️ <b>Recuperación {html.escape(activo)} [{modo} {dur_label}]</b>: "
+                    f"⏱️ <b>Recuperación LOS {html.escape(activo)} [{modo} {dur_label}]</b>: "
                     f"habría ganado al minuto <b>+{extra_min}</b> ({mov:+.1f} pips)"
                 )
                 return
-        await enviar(
-            f"⏱️ <b>Recuperación {html.escape(activo)} [{modo} {dur_label}]</b>: "
-            f"no recuperó en +{MIN_SEGUIMIENTO_LOS} min"
-        )
+            if res_inicial == "WIN" and mov <= 0:
+                await enviar(
+                    f"⏱️ <b>Giro WIN {html.escape(activo)} [{modo} {dur_label}]</b>: "
+                    f"habría pasado a perder al minuto <b>+{extra_min}</b> ({mov:+.1f} pips)"
+                )
+                return
+        if res_inicial == "LOS":
+            await enviar(
+                f"⏱️ <b>Recuperación LOS {html.escape(activo)} [{modo} {dur_label}]</b>: "
+                f"no recuperó en +{MIN_SEGUIMIENTO_POST} min"
+            )
+        else:
+            await enviar(
+                f"⏱️ <b>Solidez WIN {html.escape(activo)} [{modo} {dur_label}]</b>: "
+                f"se mantuvo ganada durante los +{MIN_SEGUIMIENTO_POST} min"
+            )
     except Exception as e:
-        print(f"Error rastreando recuperacion {activo}: {e}")
+        print(f"Error rastreando post-cierre {activo}: {e}")
 
 async def reportar_lote(dur_seg):
     lt = lotes[dur_seg]
@@ -1099,10 +1144,11 @@ async def auditar(api, activo, modo, direc, pts_txt, inds_txt, tiempos_seg, prec
 
             if res == "LOS":
                 bloquear_divisas_activo(activo)
-                if dur_seg == tiempos_seg[-1]:
-                    asyncio.create_task(rastrear_recuperacion(api, activo, modo, direc, dur_label, precio, pip))
             elif res == "WIN":
                 estado.setdefault(clave_estado, {"ultimo": 0.0, "activo": False})["ultimo"] = time.time()
+
+            if dur_seg == tiempos_seg[-1] and res in ("WIN", "LOS"):
+                asyncio.create_task(rastrear_post_cierre(api, activo, modo, direc, dur_label, res, precio, pip))
 
             lt = lotes[dur_seg]
             if res != "EMP" and id_op not in lt["ids"]:
@@ -1177,11 +1223,11 @@ async def analizar_todos(cerradas, dt_perth):
             c = calcular_otc(activo, df1, df5, df15)
             ops = evaluar_otc(c, dt_perth.hour) if c is not None else []
 
-        for modo, direc, pts, max_pts, tiempos_seg, inds_txt, rsi_v, adx_v, precio_c in ops:
+        for modo, direc, pts, max_pts, tiempos_seg, inds_txt, rsi_v, adx_v in ops:
             if not modo_disponible(activo, modo):
                 continue
             ratio = pts / max_pts
-            senales.append((activo, modo, direc, pts, max_pts, ratio, tiempos_seg, pay, inds_txt, rsi_v, adx_v, precio_c))
+            senales.append((activo, modo, direc, pts, max_pts, ratio, tiempos_seg, pay, inds_txt, rsi_v, adx_v))
 
     senales.sort(key=lambda x: (x[5], x[7]), reverse=True)
     return senales[:MAX_ALERTAS_MIN]
@@ -1215,10 +1261,10 @@ async def main():
     modo_demo_txt = f"DEMO ON (${MONTO_DEMO} | Sin tope perdidas)" if (EJECUTAR_DEMO and (not SOLO_SI_ES_DEMO or ssid_es_demo())) else "SOLO ALERTAS"
 
     await enviar(
-        f"🤖 <b>Bot Híbrido v9 activo ({modo_demo_txt} | Lote {LOTE})</b>\n"
-        f"• OTC (24h): {otc_ok} divisas (TEND2 2m y 2m10s &gt;=5/8, REV5 5m, REV10 10m, REV15 15m)\n"
+        f"🤖 <b>Bot Híbrido v10 activo ({modo_demo_txt} | Lote {LOTE})</b>\n"
+        f"• OTC (24h): {otc_ok} divisas (Ondas TEND2 2m+2m10s | Extremos REV5 5m, REV10 10m, REV15 15m)\n"
         f"• Normales ({HORA_NORMALES_INI}:00-{HORA_NORMALES_FIN}:00 Perth): {norm_ok} divisas (G1 + Alligator/Fractal 2m/3m)\n"
-        f"• Payout mín: {PAYOUT_MIN}% | Tablas con columna PIPS y rastreo +15m"
+        f"• Payout mín: {PAYOUT_MIN}% | Precio real en vivo + rastreo +15m (WIN y LOS)"
     )
 
     inicio = time.time()
@@ -1238,36 +1284,36 @@ async def main():
             if (2 <= seg <= 5 and ("ent", minuto) not in hechos
                     and en_ventana(ahora - 5)):
                 hechos.add(("ent", minuto))
-                for activo, modo, direc, pts, max_pts, _, tiempos_seg, pay, inds_txt, rsi_v, adx_v, precio_c in await analizar_todos(cerradas=True, dt_perth=dt_perth):
+                for activo, modo, direc, pts, max_pts, _, tiempos_seg, pay, inds_txt, rsi_v, adx_v in await analizar_todos(cerradas=True, dt_perth=dt_perth):
                     if not (activo_base_ok(activo, dt_perth) and modo_disponible(activo, modo)):
                         continue
-                    ts = int(time.time())
-                    hora_ent_str = datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
                     clave_estado = (activo, modo)
                     estado[clave_estado]["ultimo"] = time.time()
                     estado[clave_estado]["activo"] = True
                     t_str = " y ".join(fmt_duracion(s) for s in tiempos_seg)
                     pts_txt = f"{pts}/{max_pts}"
-                    estado_demo = await ejecutar_ordenes_demo(api, activo, direc, tiempos_seg)
+                    estado_demo, precio_vivo = await ejecutar_ordenes_demo(api, activo, direc, tiempos_seg)
+                    ts = int(time.time())
+                    hora_ent_str = datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
 
                     etiquetas = {
                         "NORM": "🏆 ENTRAR COMPRA [NORMAL]" if direc == "COMPRA" else "🏆 ENTRAR VENTA [NORMAL]",
-                        "TEND2": "🟢 ENTRAR COMPRA [2M + 2M10S]" if direc == "COMPRA" else "🔴 ENTRAR VENTA [2M + 2M10S]",
-                        "REV5": "🔄 ENTRAR COMPRA [REBOTE M5]" if direc == "COMPRA" else "🔄 ENTRAR VENTA [REBOTE M5]",
-                        "REV10": "🏛️ ENTRAR COMPRA [REBOTE M15]" if direc == "COMPRA" else "🏛️ ENTRAR VENTA [REBOTE M15]",
-                        "REV15": "🏰 ENTRAR COMPRA [REBOTE M30]" if direc == "COMPRA" else "🏰 ENTRAR VENTA [REBOTE M30]",
+                        "TEND2": "🟢 ENTRAR COMPRA [ONDA 2M + 2M10S]" if direc == "COMPRA" else "🔴 ENTRAR VENTA [ONDA 2M + 2M10S]",
+                        "REV5": "🔄 ENTRAR COMPRA [PISO M5]" if direc == "COMPRA" else "🔄 ENTRAR VENTA [TECHO M5]",
+                        "REV10": "🏛️ ENTRAR COMPRA [PISO M15]" if direc == "COMPRA" else "🏛️ ENTRAR VENTA [TECHO M15]",
+                        "REV15": "🏰 ENTRAR COMPRA [PISO M30]" if direc == "COMPRA" else "🏰 ENTRAR VENTA [TECHO M30]",
                     }
                     icono = etiquetas.get(modo, direc)
 
                     await enviar(
                         f"{icono}\n{activo} ({pts_txt}) | Payout: {pay}% | Tiempo: {t_str}\n"
-                        f"Hora Entrada: {hora_ent_str} | Precio {precio_c:.5f}\n"
+                        f"Hora Entrada: {hora_ent_str} | Precio Vivo {precio_vivo:.5f}\n"
                         f"RSI {rsi_v:.1f} | ADX(5m) {adx_v:.1f}\n"
                         f"Indicadores: {html.escape(inds_txt)}\n"
                         f"Orden: <b>{estado_demo}</b>"
                     )
                     asyncio.create_task(
-                        auditar(api, activo, modo, direc, pts_txt, inds_txt, tiempos_seg, precio_c, ts, rsi_v, adx_v)
+                        auditar(api, activo, modo, direc, pts_txt, inds_txt, tiempos_seg, precio_vivo, ts, rsi_v, adx_v)
                     )
 
             if len(hechos) > 20:
