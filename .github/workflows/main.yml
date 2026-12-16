@@ -1,8 +1,13 @@
-name: Bot Trading 4PM-10PM Perth
+yaml
+name: Bot Trading v11 OTC 24h
 on:
   schedule:
-    - cron: '55 7 * * 1-5'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: bot-v11
+  cancel-in-progress: false
 
 jobs:
   ejecutar-bot:
@@ -13,5 +18,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install yfinance pandas ta requests pytz
-      - run: python3 -u radar_nube.py
+      - name: Instalar dependencias
+        run: pip install BinaryOptionsToolsV2 pandas numpy
+      - name: Ejecutar bot
+        run: python3 -u bot_v11.py
+        env:
+          PO_SSID: ${{ secrets.PO_SSID }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
