@@ -20,7 +20,7 @@ jobs:
       - name: Instalar dependencias
         run: pip install BinaryOptionsToolsV2 pandas numpy
       - name: Ejecutar bot
-        run: python3 -u bot_v11.py
+        run: python3 -u radar_nube.py
         env:
           PO_SSID: ${{ secrets.PO_SSID }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
