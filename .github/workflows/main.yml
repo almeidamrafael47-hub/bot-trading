@@ -1,4 +1,3 @@
-yaml
 name: Bot Trading v11 OTC 24h
 on:
   schedule:
