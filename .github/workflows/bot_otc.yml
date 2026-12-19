@@ -1,4 +1,4 @@
-name: Bot OTC
+name: Bot cuenta demo
 
 on:
   schedule:
