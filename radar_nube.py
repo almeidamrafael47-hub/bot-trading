@@ -1,3 +1,4 @@
+borraresto
 """
 Bot Hibrido OTC (24h) + Mercado Normal (16:00-22:00 Perth) -> Telegram + REAL/DEMO [v12_recoleccion + modo real COP]
 
