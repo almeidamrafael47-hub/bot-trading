@@ -1358,9 +1358,10 @@ async def reportar_lote(modo, dur_seg):
 
     por_pts = {}
     por_franja = {}
-    por_dir = {"COM":, "VEN":}
-    por_rsi = {"EXTREMO":, "FUERA":}
-    por_adx = {"ADX<33":, "ADX>=33":}
+    por_dir = {"COM": list((0, 0)), "VEN": list((0, 0))}
+    por_rsi = {"EXTREMO": list((0, 0)), "FUERA": list((0, 0))}
+    por_adx = {"ADX<33": list((0, 0)), "ADX>=33": list((0, 0))}
+
 
     for fila in lt["filas"]:
         partes = fila.split()
