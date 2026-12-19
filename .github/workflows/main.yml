@@ -1,4 +1,4 @@
-name: Bot Trading v11 OTC 24h
+name: Bot cuenta realv11 OTC 24h
 on:
   schedule:
     - cron: '0 */6 * * *'
