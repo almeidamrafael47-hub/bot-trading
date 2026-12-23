@@ -1,35 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Radar OTC v14_matriz  ->  MATRIZ DE PARAMETROS x TEMPORALIDADES (solo OTC, por precio)
+Radar v15_regulado_demo -> MERCADO REAL MULTI-ACTIVO + SELECTOR ADX + EJECUCION CONTINUA EN DEMO
 
-IDEA
-  Cada "set" es un juego de parametros (reglas de entrada). Cuando un set dispara, el bot
-  mide el resultado de esa MISMA entrada en todas las temporalidades de su familia:
-      TEND  : 2m, 2m10s, 5m, 10m, 15m
-      REV   : 2m, 5m, 10m, 15m
-      TREND : 2m, 2m10s, 5m, 10m, 15m
-      NEW   : 2m, 2m10s, 5m, 10m, 15m   (4 sets nuevos creados para esta prueba)
-  Cada combinacion (set, duracion) tiene su propia tabla, que se envia al completar cada lote.
+ACTIVOS CUBIERTOS (0% OTC, autodescubrimiento seguro de simbolos validos en Pocket Option):
+  - Divisas reguladas (21 pares mayores y cruces)
+  - Criptomonedas reales (BTC, ETH, SOL, XRP, LTC, ADA, DOT, DOGE, AVAX, LINK, BNB, MATIC)
+  - Materias primas (Oro XAUUSD, Plata XAGUSD, Platino, Petroleo WTI / Brent, Gas Natural)
+  - Empresas e Indices (AAPL, MSFT, NVDA, TSLA, AMZN, GOOGL, META, NFLX, AMD, INTC, BA, JPM, etc.)
 
-SETS
-  TD10*  v10 (APROXIMADA): reglas estrictas V10+ que v12 conservaba dentro de TEND2
-  TD11*  v11 (RECONSTRUIDA desde restos de v12): compra simetrica a la venta
-  TD12   v12 exacta        TD13  v13 exacta
-  RV11*  REV5 de v11 (RECONSTRUIDA: muro M5 zona 0.30, sin extremo de canal, 3/3 puntos)
-  RV-M5  REV5 v12 = v13    RV-M15L REV10/REV15 v12 = REV15 v13    RV-M15S REV10 v13
-  TR-M5  TREND5 v12 = v13  TR-M15  TREND10 v12 = v13
-  N1 Bollinger + vela de rechazo | N2 Fibonacci + tendencia | N3 Donchian + compresion | N4 S/R + martillo/envolvente
-  (* = reconstruccion; para poner el codigo real de v10/v11 edita set_td10 / set_td11 / set_rv11)
-
-PERSISTENCIA
-  estado_v14.json (contadores + lote en curso) y resultados_v14.csv (cada resultado).
-  En GitHub Actions el bot los sube al repositorio cada 10 min y al terminar (git commit + push).
-  Al arrancar se cargan solos, asi que el relevo de 6h no pierde nada.
-
-SIMULACION
-  Por defecto NO abre ordenes: mide por precio (mismo metodo de v12/v13). Si quieres ordenes en
-  DEMO para algunas combinaciones, pon ABRIR_ORDENES_DEMO = True y llena ORDENES_DEMO_COMBOS.
-  Nunca abre ordenes si el SSID no es de cuenta demo.
+REGLAS DE ENTRADA (mismas reglas v14 + filtro de regimen por ADX):
+  - RANGO (ADX < 26)     : N1 (5m), RV-M5 (5m), N4 (2m)
+  - TENDENCIA (ADX >= 26): N2 (10m, 15m) [Retroceso Fibonacci 38.2%-61.8%]
+  - Pausa automatica     : 10:00 - 14:30 AWST (zona muerta previa a Londres)
 """
 import asyncio
 import html
@@ -51,46 +33,75 @@ import pandas as pd
 
 try:
     from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
-except Exception:          # permite importar el archivo para pruebas sin la libreria
+except Exception:
     PocketOptionAsync = None
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 # ----------------------------- CONFIGURACION -----------------------------
-VERSION_ESTRATEGIA = "v14_matriz"
+VERSION_ESTRATEGIA = "v15_regulado_demo"
 DIR_DATOS = os.environ.get("RADAR_DIR", ".")
-ESTADO_ARCH = os.path.join(DIR_DATOS, "estado_v14.json")
-RESULTADOS_CSV = os.path.join(DIR_DATOS, "resultados_v14.csv")
+ESTADO_ARCH = os.path.join(DIR_DATOS, "estado_v15.json")
+RESULTADOS_CSV = os.path.join(DIR_DATOS, "resultados_v15.csv")
 
 SSID = (os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID').strip()
 _m = re.search(r"\d{8,12}:[A-Za-z0-9_-]{35}", os.environ.get("TELEGRAM_TOKEN", ""))
 TOKEN = _m.group(0) if _m else "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
 CHAT_ID = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 
-# Ordenes DEMO opcionales (por defecto solo simulacion por precio)
-ABRIR_ORDENES_DEMO = False
-MONTO_DEMO = 1.0
-ORDENES_DEMO_COMBOS = set()        # ejemplo: {("TD13", 120), ("N2", 300)}
+# ------------------- EJECUCION CONTINUA EN CUENTA DEMO -------------------
+ABRIR_ORDENES_DEMO = True
+MONTO_DEMO = 1.0                  # importe fijo por operacion en cuenta demo ($1.00)
+ORDENES_DEMO_COMBOS = {
+    ("N1", 300),                  # N1 en 5m
+    ("RV-M5", 300),               # RV-M5 en 5m
+    ("N4", 120),                  # N4 en 2m
+    ("N2", 600),                  # N2 en 10m
+    ("N2", 900),                  # N2 en 15m
+}
 
-PARES_OTC = [
-    "CHFJPY_otc", "AUDJPY_otc", "GBPAUD_otc", "USDCHF_otc", "USDCAD_otc",
-    "GBPJPY_otc", "EURJPY_otc", "CADJPY_otc", "EURGBP_otc", "GBPUSD_otc",
-    "AUDCAD_otc", "EURCHF_otc", "GBPCHF_otc", "EURAUD_otc", "EURCAD_otc",
-    "GBPCAD_otc", "NZDJPY_otc", "CADCHF_otc", "NZDCAD_otc", "NZDCHF_otc",
-    "USDJPY_otc", "EURUSD_otc", "AUDUSD_otc", "NZDUSD_otc",
+# ----------------------- UNIVERSO MULTI-ACTIVO REAL ----------------------
+DIVISAS_REALES = [
+    "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD", "NZDUSD",
+    "EURJPY", "GBPJPY", "EURGBP", "EURAUD", "EURCAD", "EURCHF",
+    "GBPAUD", "GBPCAD", "GBPCHF", "AUDJPY", "CADJPY", "CHFJPY", "NZDJPY", "AUDCAD",
 ]
-TODOS_ACTIVOS = list(PARES_OTC)
+
+CRIPTOS_REALES = [
+    "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD", "ADAUSD",
+    "DOTUSD", "DOGEUSD", "AVAXUSD", "LINKUSD", "BNBUSD", "MATICUSD",
+]
+
+MATERIAS_PRIMAS = [
+    "XAUUSD", "XAGUSD", "XPTUSD", "USCrude", "UKBrent", "WTI", "BRENT", "NATGAS",
+]
+
+EMPRESAS_INDICES = [
+    "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META", "NFLX",
+    "AMD", "INTC", "BA", "JPM", "V", "KO", "MCD", "DIS", "NKE",
+    "SPY", "QQQ", "US30", "NAS100", "SPX500",
+]
+
+# 0% OTC: el bot filtra automaticamente los simbolos que el servidor tenga activos
+TODOS_ACTIVOS = DIVISAS_REALES + CRIPTOS_REALES + MATERIAS_PRIMAS + EMPRESAS_INDICES
 
 TZ = ZoneInfo("Australia/Perth")
-PAYOUT_MIN = 85
-PUNTO_EQUILIBRIO = round(100 / (1 + PAYOUT_MIN / 100), 1)   # 54.1%
-LOCK_SEG = 300                    # minimo entre dos senales del mismo (par, set)
-LOTE = 10                         # senales por tabla antes de enviarla
-MENSAJE_ENTRADA = True            # un aviso por par y minuto con los sets que dispararon
-MATRIZ_CADA_SEG = 3600            # resumen en matriz cada hora
-INTERVALO_TG = 1.5                # segundos minimos entre mensajes de Telegram
-PUSH_CADA_SEG = 600               # subida del estado al repositorio (GitHub Actions)
+PAYOUT_MIN = 80                   # umbral minimo de rentabilidad para abrir senal/orden
+PUNTO_EQUILIBRIO = round(100 / (1 + PAYOUT_MIN / 100), 1)   # 55.6% para payout 80%
+LOCK_SEG = 300                    # 5 min minimo entre senales del mismo (activo, set)
+LOTE = 10
+MENSAJE_ENTRADA = True
+MATRIZ_CADA_SEG = 3600
+INTERVALO_TG = 1.5
+PUSH_CADA_SEG = 600
+
+# Umbrales del Selector de Regimen por ADX
+ADX_MAX_RANGO = 26.0              # N1, RV-M5 y N4 solo disparan con ADX < 26
+ADX_MIN_TENDENCIA = 26.0          # N2 solo dispara con ADX >= 26
+
+# Filtro horario (AWST Perth): bloquea 10:00 - 14:30 AWST (zona muerta pre-Londres)
+BLOQUEAR_ZONA_MUERTA = True
 
 HISTORIAL_M1_SEG = 18000
 HISTORIAL_M5_SEG = 60000
@@ -103,19 +114,54 @@ MAX_VELAS_M30 = 60
 
 EN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
 MAX_RUN_SEG = 21300
-CIERRE_ENTRADAS_SEG = 960         # deja de abrir senales 16 min antes del relevo para cerrar las abiertas
+CIERRE_ENTRADAS_SEG = 960
 
-DURS = {
-    "TEND": (120, 130, 300, 600, 900),
-    "REV": (120, 300, 600, 900),
-    "TREND": (120, 130, 300, 600, 900),
-    "NEW": (120, 130, 300, 600, 900),
+DURS_POR_SET = {
+    "N1": (300,),                 # 5m
+    "RV-M5": (300,),              # 5m
+    "N4": (120,),                 # 2m
+    "N2": (600, 900),             # 10m y 15m
 }
+
+
+def categoria_activo(activo):
+    if activo in CRIPTOS_REALES:
+        return "CRIPTO"
+    if activo in MATERIAS_PRIMAS:
+        return "MATERIA"
+    if activo in EMPRESAS_INDICES:
+        return "EMPRESA"
+    return "DIVISA"
+
+
+def pip_de(activo):
+    if activo in CRIPTOS_REALES:
+        if "BTC" in activo:
+            return 1.0
+        if "ETH" in activo or "BNB" in activo or "SOL" in activo:
+            return 0.1
+        return 0.001
+    if activo in MATERIAS_PRIMAS:
+        return 0.01
+    if activo in EMPRESAS_INDICES:
+        return 0.01
+    return 0.01 if "JPY" in activo else 0.0001
 
 
 def fmt_duracion(seg):
     m, s = divmod(int(seg), 60)
     return f"{m}m{s:02d}s" if s else f"{m}m"
+
+
+def horario_permitido(dt_perth, activo):
+    # Criptos operan 24/7; divisas/materias/empresas respetan cierre de fin de semana
+    if activo not in CRIPTOS_REALES and dt_perth.weekday() >= 5:
+        return False
+    if BLOQUEAR_ZONA_MUERTA:
+        minutos_dia = dt_perth.hour * 60 + dt_perth.minute
+        if 600 <= minutos_dia < 870:  # 10:00 a 14:30 AWST
+            return False
+    return True
 
 
 # ------------------------------ INDICADORES ------------------------------
@@ -144,13 +190,6 @@ def stoch(h, l, c, k=14, smooth=3, d=3):
     raw = 100 * (c - ll) / (hh - ll).replace(0, np.nan)
     kk = raw.rolling(smooth).mean()
     return kk, kk.rolling(d).mean()
-
-
-def cci(h, l, c, n=20):
-    tp = (h + l + c) / 3
-    sma = tp.rolling(n).mean()
-    md = tp.rolling(n).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
-    return (tp - sma) / (0.015 * md.replace(0, np.nan))
 
 
 def atr_serie(h, l, c, n=14):
@@ -325,7 +364,7 @@ async def descargar_historial_inicial(api, activo):
     if activo in activos_invalidos:
         return
     try:
-        df30 = a_df(await asyncio.wait_for(api.get_candles(activo, 1800, HISTORIAL_M30_SEG), 25))
+        df30 = a_df(await asyncio.wait_for(api.get_candles(activo, 1800, HISTORIAL_M30_SEG), 20))
         if not df30.empty:
             _cargar_bucket(velas_m30[activo], df30, MAX_VELAS_M30)
             recalcular_muros(velas_m30[activo], sr_m30_cache, activo, 1800, 48, sep_velas=4, min_toques=1)
@@ -334,7 +373,7 @@ async def descargar_historial_inicial(api, activo):
             activos_invalidos.add(activo)
             return
     try:
-        df15 = a_df(await asyncio.wait_for(api.get_candles(activo, 900, HISTORIAL_M15_SEG), 25))
+        df15 = a_df(await asyncio.wait_for(api.get_candles(activo, 900, HISTORIAL_M15_SEG), 20))
         if not df15.empty:
             _cargar_bucket(velas_m15[activo], df15, MAX_VELAS_M15)
             recalcular_muros(velas_m15[activo], sr_m15_cache, activo, 900, MAX_VELAS_M15, sep_velas=5, min_toques=1)
@@ -343,7 +382,7 @@ async def descargar_historial_inicial(api, activo):
             activos_invalidos.add(activo)
             return
     try:
-        df5 = a_df(await asyncio.wait_for(api.get_candles(activo, 300, HISTORIAL_M5_SEG), 25))
+        df5 = a_df(await asyncio.wait_for(api.get_candles(activo, 300, HISTORIAL_M5_SEG), 20))
         if not df5.empty:
             _cargar_bucket(velas_m5[activo], df5, MAX_VELAS_M5)
             recalcular_muros(velas_m5[activo], sr_m5_cache, activo, 300, MAX_VELAS_M5, sep_velas=8, min_toques=2)
@@ -352,8 +391,8 @@ async def descargar_historial_inicial(api, activo):
             activos_invalidos.add(activo)
             return
     try:
-        df1 = a_df(await asyncio.wait_for(api.get_candles(activo, 60, HISTORIAL_M1_SEG), 20))
-        if not df1.empty and (time.time() - df1["time"].iloc[-1] <= 150):
+        df1 = a_df(await asyncio.wait_for(api.get_candles(activo, 60, HISTORIAL_M1_SEG), 15))
+        if not df1.empty and (time.time() - df1["time"].iloc[-1] <= 180):
             _cargar_bucket(velas_m1[activo], df1, MAX_VELAS_M1)
     except Exception as e:
         if "Invalid asset" in str(e):
@@ -432,13 +471,12 @@ async def precio_actual(api, activo):
         ultimo_m = max(bucket.keys())
         if time.time() - ultimo_m <= 75:
             return float(bucket[ultimo_m]["close"])
-    v = await asyncio.wait_for(api.get_candles(activo, 60, 180), 20)
+    v = await asyncio.wait_for(api.get_candles(activo, 60, 180), 15)
     return float(a_df(v)["close"].iloc[-1])
 
 
 # ----------------------- INDICADORES COMUNES POR PAR ----------------------
 def info_fibo(df5, precio):
-    """Retroceso de Fibonacci del ultimo swing M5 (~3h). Devuelve (ok_alcista, ok_bajista, ratio)."""
     n = min(36, len(df5))
     if n < 12:
         return False, False, 9.0
@@ -450,16 +488,16 @@ def info_fibo(df5, precio):
     atr5 = float(atr_serie(df5["high"], df5["low"], df5["close"], n=14).iloc[-1])
     if rng <= 0 or np.isnan(atr5) or rng < 1.5 * atr5:
         return False, False, 9.0
-    if ilo < ihi:                                   # impulso alcista y retroceso
+    if ilo < ihi:
         ratio = (hi - precio) / rng
         return (0.382 <= ratio <= 0.618), False, float(ratio)
-    if ihi < ilo:                                   # impulso bajista y rebote
+    if ihi < ilo:
         ratio = (precio - lo) / rng
         return False, (0.382 <= ratio <= 0.618), float(ratio)
     return False, False, 9.0
 
 
-def calcular_otc(activo, df1, df5, df15):
+def calcular_indicadores(activo, df1, df5, df15):
     if len(df1) < 35 or len(df5) < 22:
         return None
 
@@ -469,12 +507,11 @@ def calcular_otc(activo, df1, df5, df15):
     adx5_s = adx_serie(df5["high"], df5["low"], df5["close"], n=7)
     bb_up, bb_mid, bb_low = bollinger(c, 20, 2.0)
 
-    c1, c2, c3 = c.iloc[-1], c.iloc[-2], c.iloc[-3]
-    o1, o2, o3 = o.iloc[-1], o.iloc[-2], o.iloc[-3]
+    c1, c2 = c.iloc[-1], c.iloc[-2]
+    o1, o2 = o.iloc[-1], o.iloc[-2]
     h1, l1 = h.iloc[-1], l.iloc[-1]
     rango1 = max(h1 - l1, 1e-9)
-    cuerpo1, cuerpo2, cuerpo3 = abs(c1 - o1), abs(c2 - o2), abs(c3 - o3)
-    cuerpo_prom = (cuerpo1 + cuerpo2 + cuerpo3) / 3.0
+    cuerpo1, cuerpo2 = abs(c1 - o1), abs(c2 - o2)
     mecha_sup = h1 - max(c1, o1)
     mecha_inf = min(c1, o1) - l1
 
@@ -489,7 +526,6 @@ def calcular_otc(activo, df1, df5, df15):
                 break
         return n
 
-    consec_verdes, consec_rojas = racha(1, True), racha(1, False)
     prev_verdes, prev_rojas = racha(2, True), racha(2, False)
 
     vent20 = min(20, len(df1))
@@ -504,16 +540,6 @@ def calcular_otc(activo, df1, df5, df15):
     max60, min60 = float(h.iloc[-vent60:].max()), float(l.iloc[-vent60:].min())
     pos_canal60 = (c1 - min60) / max(max60 - min60, 1e-9)
 
-    rompe_arriba6 = bool(c1 > float(h.iloc[-7:-1].max()))
-    rompe_abajo6 = bool(c1 < float(l.iloc[-7:-1].min()))
-    rompe_arriba5 = bool(c1 > float(h.iloc[-6:-1].max()))
-    rompe_arriba = bool(c1 > float(h.iloc[-5:-1].max()))     # 4 velas
-    rompe_abajo = bool(c1 < float(l.iloc[-5:-1].min()))      # 4 velas
-    don_hi = float(h.iloc[-21:-1].max())
-    don_lo = float(l.iloc[-21:-1].min())
-
-    ema20_5m = float(ema(df5["close"], 20).iloc[-1])
-    close_5m = float(df5["close"].iloc[-1])
     tend5_alc = tend5_baj = tend15_alc = tend15_baj = False
     if len(df5) >= 52:
         e20, e50 = float(ema(df5["close"], 20).iloc[-1]), float(ema(df5["close"], 50).iloc[-1])
@@ -522,19 +548,10 @@ def calcular_otc(activo, df1, df5, df15):
         e20, e50 = float(ema(df15["close"], 20).iloc[-1]), float(ema(df15["close"], 50).iloc[-1])
         tend15_alc, tend15_baj = bool(e20 > e50), bool(e20 < e50)
 
-    _, _, dist_piso5, dist_techo5 = consultar_muro(sr_m5_cache, activo, c1, 0.30, 2)
     en_piso5, en_techo5, _, _ = consultar_muro(sr_m5_cache, activo, c1, 0.45, 2)
-    en_piso5_30, en_techo5_30, _, _ = consultar_muro(sr_m5_cache, activo, c1, 0.30, 2)
-    en_piso15_v13, en_techo15_v13, _, _ = consultar_muro(sr_m15_cache, activo, c1, 0.45, 2)
-    en_piso15, en_techo15, dist_piso15, dist_techo15 = consultar_muro(sr_m15_cache, activo, c1, 0.80, 1)
     en_piso15_50, en_techo15_50, _, _ = consultar_muro(sr_m15_cache, activo, c1, 0.50, 1)
 
     fib_up_ok, fib_dn_ok, fib_ratio = info_fibo(df5, c1)
-
-    bw = (bb_up - bb_low) / bb_mid.replace(0, np.nan)
-    bw100 = bw.iloc[-100:].dropna()
-    min15 = bw.iloc[-16:-1].min()
-    sq_rank = float((bw100 <= min15).mean()) if (len(bw100) >= 30 and not pd.isna(min15)) else 1.0
 
     toca_bb_low = bool((l.iloc[-3:] <= bb_low.iloc[-3:]).any())
     toca_bb_up = bool((h.iloc[-3:] >= bb_up.iloc[-3:]).any())
@@ -549,34 +566,19 @@ def calcular_otc(activo, df1, df5, df15):
         "close": float(c1), "open": float(o1),
         "cuerpo1": float(cuerpo1), "cuerpo2": float(cuerpo2),
         "mecha_sup": float(mecha_sup), "mecha_inf": float(mecha_inf), "rango1": float(rango1),
-        "consec_verdes": consec_verdes, "consec_rojas": consec_rojas,
         "prev_verdes": prev_verdes, "prev_rojas": prev_rojas,
         "cascada_baj": bool(cascada_baj), "cascada_alc": bool(cascada_alc),
         "pos_canal60": float(pos_canal60),
-        "rompe_arriba": rompe_arriba, "rompe_abajo": rompe_abajo,
-        "rompe_arriba5": rompe_arriba5, "rompe_arriba6": rompe_arriba6, "rompe_abajo6": rompe_abajo6,
-        "rompe_don_up": bool(c1 > don_hi), "rompe_don_dn": bool(c1 < don_lo),
-        "onda_alcista_5m": bool(close_5m > ema20_5m), "onda_bajista_5m": bool(close_5m < ema20_5m),
         "tend5_alc": tend5_alc, "tend5_baj": tend5_baj, "tend15_alc": tend15_alc, "tend15_baj": tend15_baj,
         "en_piso5": en_piso5, "en_techo5": en_techo5,
-        "en_piso5_30": en_piso5_30, "en_techo5_30": en_techo5_30,
-        "dist_piso5": float(dist_piso5), "dist_techo5": float(dist_techo5),
-        "en_piso15_v13": en_piso15_v13, "en_techo15_v13": en_techo15_v13,
-        "en_piso15": en_piso15, "en_techo15": en_techo15,
         "en_piso15_50": en_piso15_50, "en_techo15_50": en_techo15_50,
-        "dist_piso15": float(dist_piso15), "dist_techo15": float(dist_techo15),
-        "sin_vela_gigante": bool(cuerpo1 <= cuerpo_prom * 1.9),
         "fib_up_ok": bool(fib_up_ok), "fib_dn_ok": bool(fib_dn_ok), "fib_ratio": float(fib_ratio),
-        "sq_rank": sq_rank, "toca_bb_low": toca_bb_low, "toca_bb_up": toca_bb_up,
+        "toca_bb_low": toca_bb_low, "toca_bb_up": toca_bb_up,
         "hammer": hammer, "star": star, "engulf_alc": engulf_alc, "engulf_baj": engulf_baj,
-        "ema9": float(ema(c, 9).iloc[-1]), "ema21": float(ema(c, 21).iloc[-1]), "ema50": float(ema(c, 50).iloc[-1]),
         "rsi": float(rsi_s.iloc[-1]), "rsi_prev": float(rsi_s.iloc[-2]),
         "macd_hist": float(mh.iloc[-1]), "macd_hist_prev": float(mh.iloc[-2]),
         "k": float(k.iloc[-1]), "k_prev": float(k.iloc[-2]), "d": float(d.iloc[-1]),
-        "cci": float(cci(h, l, c).iloc[-1]),
-        "adx5": float(adx5_s.iloc[-1]), "adx5_prev": float(adx5_s.iloc[-2]),
-        "ema10_5m": float(ema(df5["close"], 10).iloc[-1]),
-        "bb_up": float(bb_up.iloc[-1]), "bb_low": float(bb_low.iloc[-1]),
+        "adx5": float(adx5_s.iloc[-1]),
     }
     if any(isinstance(v, float) and math.isnan(v) for v in out.values()):
         return None
@@ -584,275 +586,54 @@ def calcular_otc(activo, df1, df5, df15):
 
 
 # ============================ SETS DE PARAMETROS ===========================
-# Firma de cada set: fn(c, hora_perth) -> lista de (direccion, pts, max_pts, req, inds)
-
-# ---------------------------- FAMILIA TEND --------------------------------
-def _acts8_c(c, rsi_ok, vela_ok, adx_ok):
-    crit = [("EMA9>21", c["close"] > c["ema9"] > c["ema21"]), ("RSI_OK", rsi_ok),
-            ("MACD+", c["macd_hist"] > c["macd_hist_prev"]),
-            ("STOCH+", c["k"] > c["d"] and 35 <= c["k"] <= 75),
-            ("CCI+", 60 <= c["cci"] <= 130), ("VELA2", vela_ok), ("ADX5+", adx_ok),
-            ("EMA10_5m", c["close"] > c["ema10_5m"])]
-    return [n for n, ok in crit if ok]
-
-
-def _acts8_v(c, rsi_ok, vela_ok, adx_ok):
-    crit = [("EMA9<21", c["close"] < c["ema9"] < c["ema21"]), ("RSI_OK", rsi_ok),
-            ("MACD-", c["macd_hist"] < c["macd_hist_prev"]),
-            ("STOCH-", c["k"] < c["d"] and 25 <= c["k"] <= 65),
-            ("CCI-", -130 <= c["cci"] <= -60), ("VELA2", vela_ok), ("ADX5-", adx_ok),
-            ("EMA10_5m", c["close"] < c["ema10_5m"])]
-    return [n for n, ok in crit if ok]
-
-
-def _estrictos_v10(c):
-    est_c = (c["consec_verdes"] == 2 and c["dist_techo5"] >= 0.30
-             and c["mecha_sup"] <= c["rango1"] * 0.35
-             and c["adx5"] >= 28.0 and c["adx5"] >= c["adx5_prev"]
-             and 50.0 <= c["rsi"] <= 67.0 and c["rompe_arriba6"])
-    est_v = (c["consec_rojas"] == 2 and c["dist_piso5"] >= 0.30
-             and c["mecha_inf"] <= c["rango1"] * 0.35
-             and c["adx5"] >= 28.0 and c["adx5"] >= c["adx5_prev"]
-             and 33.0 <= c["rsi"] <= 50.0 and c["rompe_abajo6"])
-    return est_c, est_v
-
-
-def _tend_venta_v12(c):
-    adx_ok = c["adx5"] >= 24.0
-    rsi_ok = 30.0 <= c["rsi"] <= 52.0
-    vela_ok = (2 <= c["consec_rojas"] <= 4 and c["dist_piso5"] >= 0.20
-               and c["mecha_inf"] <= c["rango1"] * 0.45 and c["sin_vela_gigante"] and c["close"] > c["bb_low"])
-    if not (adx_ok and rsi_ok and vela_ok and c["onda_bajista_5m"] and c["rompe_abajo"]):
-        return None
-    act = _acts8_v(c, rsi_ok, vela_ok, adx_ok)
-    return act if len(act) >= 5 else None
-
-
-def _tend_compra_v12(c):
-    adx_ok = c["adx5"] >= 28.0 and c["adx5"] >= c["adx5_prev"]
-    rsi_ok = 48.0 <= c["rsi"] <= 70.0
-    vela_ok = (2 <= c["consec_verdes"] <= 4 and c["dist_techo5"] >= 0.30
-               and c["mecha_sup"] <= c["rango1"] * 0.45 and c["sin_vela_gigante"] and c["close"] < c["bb_up"])
-    if not (adx_ok and rsi_ok and vela_ok and c["onda_alcista_5m"] and c["rompe_arriba5"]):
-        return None
-    act = _acts8_c(c, rsi_ok, vela_ok, adx_ok)
-    return act if len(act) >= 5 else None
-
-
-def _tend_compra_v11(c):
-    """v11 (reconstruida): la compra era simetrica a la venta."""
-    adx_ok = c["adx5"] >= 24.0
-    rsi_ok = 48.0 <= c["rsi"] <= 70.0
-    vela_ok = (2 <= c["consec_verdes"] <= 4 and c["dist_techo5"] >= 0.20
-               and c["mecha_sup"] <= c["rango1"] * 0.45 and c["sin_vela_gigante"] and c["close"] < c["bb_up"])
-    if not (adx_ok and rsi_ok and vela_ok and c["onda_alcista_5m"] and c["rompe_arriba"]):
-        return None
-    act = _acts8_c(c, rsi_ok, vela_ok, adx_ok)
-    return act if len(act) >= 5 else None
-
-
-def set_td12(c, hora):
+def set_rv_m5(c, hora):
     out = []
-    a = _tend_compra_v12(c)
-    if a:
-        out.append(("COMPRA", len(a), 8, 5, "TD12_UP+" + ",".join(a)))
-    a = _tend_venta_v12(c)
-    if a:
-        out.append(("VENTA", len(a), 8, 5, "TD12_DN+" + ",".join(a)))
-    return out
-
-
-def set_td10(c, hora):
-    """v10 (aproximada): solo las senales de TD12 que ademas cumplen las reglas estrictas V10+."""
-    est_c, est_v = _estrictos_v10(c)
-    out = []
-    if est_c:
-        a = _tend_compra_v12(c)
-        if a:
-            out.append(("COMPRA", len(a), 8, 5, "TD10_UP+" + ",".join(a)))
-    if est_v:
-        a = _tend_venta_v12(c)
-        if a:
-            out.append(("VENTA", len(a), 8, 5, "TD10_DN+" + ",".join(a)))
-    return out
-
-
-def set_td11(c, hora):
-    out = []
-    a = _tend_compra_v11(c)
-    if a:
-        out.append(("COMPRA", len(a), 8, 5, "TD11_UP+" + ",".join(a)))
-    a = _tend_venta_v12(c)
-    if a:
-        out.append(("VENTA", len(a), 8, 5, "TD11_DN+" + ",".join(a)))
-    return out
-
-
-def set_td13(c, hora):
-    out = []
-    adx_ok = c["adx5"] >= 28.0 and c["adx5"] >= c["adx5_prev"]
-    rsi_c = 50.0 <= c["rsi"] <= 66.0
-    rsi_v = 34.0 <= c["rsi"] <= 50.0
-    vela_c = (1 <= c["consec_verdes"] <= 2 and c["dist_techo5"] >= 0.35
-              and c["mecha_sup"] <= c["rango1"] * 0.35 and c["sin_vela_gigante"] and c["close"] < c["bb_up"])
-    vela_v = (1 <= c["consec_rojas"] <= 2 and c["dist_piso5"] >= 0.35
-              and c["mecha_inf"] <= c["rango1"] * 0.35 and c["sin_vela_gigante"] and c["close"] > c["bb_low"])
-    if adx_ok and rsi_c and vela_c and c["onda_alcista_5m"] and c["rompe_arriba5"]:
-        crit = [("EMA9>21", c["close"] > c["ema9"] > c["ema21"]), ("MACD+", c["macd_hist"] > c["macd_hist_prev"]),
-                ("STOCH+", c["k"] > c["d"] and 35 <= c["k"] <= 72), ("CCI+", 60 <= c["cci"] <= 130),
-                ("EMA10_5m", c["close"] > c["ema10_5m"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 4:
-            out.append(("COMPRA", len(act), 5, 4, "TD13_UP+" + ",".join(act)))
-    if adx_ok and rsi_v and vela_v and c["onda_bajista_5m"] and c["rompe_abajo"]:
-        crit = [("EMA9<21", c["close"] < c["ema9"] < c["ema21"]), ("MACD-", c["macd_hist"] < c["macd_hist_prev"]),
-                ("STOCH-", c["k"] < c["d"] and 28 <= c["k"] <= 65), ("CCI-", -130 <= c["cci"] <= -60),
-                ("EMA10_5m", c["close"] < c["ema10_5m"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 4:
-            out.append(("VENTA", len(act), 5, 4, "TD13_DN+" + ",".join(act)))
-    return out
-
-
-# ----------------------------- FAMILIA REV --------------------------------
-def _rev_m5(c, hora, nombre, zona30=False):
-    """REV5 de v12/v13 (zona30=False) o de v11 reconstruida (zona30=True)."""
-    out = []
-    if c["adx5"] > 55.0:
+    if c["adx5"] >= ADX_MAX_RANGO:
         return out
-    if zona30:
-        muro_techo, muro_piso, pts_min = c["en_techo5_30"], c["en_piso5_30"], 3
-        z_techo, z_piso = c["pos_canal60"] >= 0.75, c["pos_canal60"] <= 0.25
-    else:
-        muro_techo = c["en_techo5"] or c["pos_canal60"] >= 0.80
-        muro_piso = c["en_piso5"] or c["pos_canal60"] <= 0.20
-        z_techo, z_piso = c["pos_canal60"] >= 0.75, c["pos_canal60"] <= 0.25
-        pts_min = 3 if (18 <= hora < 24) else 2
+    muro_techo = c["en_techo5"] or c["pos_canal60"] >= 0.80
+    muro_piso = c["en_piso5"] or c["pos_canal60"] <= 0.20
+    z_techo, z_piso = c["pos_canal60"] >= 0.75, c["pos_canal60"] <= 0.25
+    pts_min = 3 if (18 <= hora < 24) else 2
+
     if (c["close"] < c["open"] and c["prev_verdes"] >= 2 and muro_techo and z_techo
             and (c["rsi"] >= 67.0 or c["rsi_prev"] >= 67.0)):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60), ("MECHA_SUP", c["mecha_sup"] >= c["rango1"] * 0.18),
+        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60),
+                ("MECHA_SUP", c["mecha_sup"] >= c["rango1"] * 0.18),
                 ("RSI_GIRO", c["rsi"] < c["rsi_prev"])]
         act = [n for n, ok in crit if ok]
         if len(act) >= pts_min:
-            out.append(("VENTA", len(act), 3, pts_min, nombre + "_TECHO+" + ",".join(act)))
+            out.append(("VENTA", len(act), 3, pts_min, "RVM5_TECHO+" + ",".join(act)))
+
     if (c["close"] > c["open"] and c["prev_rojas"] >= 2 and muro_piso and z_piso
             and (c["rsi"] <= 33.0 or c["rsi_prev"] <= 33.0)):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60), ("MECHA_INF", c["mecha_inf"] >= c["rango1"] * 0.18),
+        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.60),
+                ("MECHA_INF", c["mecha_inf"] >= c["rango1"] * 0.18),
                 ("RSI_GIRO", c["rsi"] > c["rsi_prev"])]
         act = [n for n, ok in crit if ok]
         if len(act) >= pts_min:
-            out.append(("COMPRA", len(act), 3, pts_min, nombre + "_PISO+" + ",".join(act)))
+            out.append(("COMPRA", len(act), 3, pts_min, "RVM5_PISO+" + ",".join(act)))
     return out
 
 
-def set_rv_m5(c, hora):
-    return _rev_m5(c, hora, "RVM5")
-
-
-def set_rv11(c, hora):
-    return _rev_m5(c, hora, "RV11", zona30=True)
-
-
-def set_rv_m15l(c, hora):
-    """REV10 de v12 = REV15 de v13: muro M15 zona 0.80, 1 punto de 3."""
-    out = []
-    if c["adx5"] > 60.0:
-        return out
-    z_techo, z_piso = c["pos_canal60"] >= 0.70, c["pos_canal60"] <= 0.30
-    if (c["close"] < c["open"] and c["prev_verdes"] >= 1 and c["en_techo15"] and z_techo
-            and (c["rsi"] >= 62.0 or c["rsi_prev"] >= 62.0)):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.45), ("MECHA_SUP", c["mecha_sup"] >= c["rango1"] * 0.12),
-                ("STOCH_GIRO", c["k"] >= 62 and c["k"] < c["k_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 1:
-            out.append(("VENTA", len(act), 3, 1, "M15L_TECHO+" + ",".join(act)))
-    if (c["close"] > c["open"] and c["prev_rojas"] >= 1 and c["en_piso15"] and z_piso
-            and (c["rsi"] <= 38.0 or c["rsi_prev"] <= 38.0)):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.45), ("MECHA_INF", c["mecha_inf"] >= c["rango1"] * 0.12),
-                ("STOCH_GIRO", c["k"] <= 38 and c["k"] > c["k_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 1:
-            out.append(("COMPRA", len(act), 3, 1, "M15L_PISO+" + ",".join(act)))
-    return out
-
-
-def set_rv_m15s(c, hora):
-    """REV10 de v13: muro M15 con 2 toques zona 0.45, RSI actual extremo, ADX<32, sin cascada, 2/3."""
-    out = []
-    if c["adx5"] >= 32.0:
-        return out
-    z_techo, z_piso = c["pos_canal60"] >= 0.78, c["pos_canal60"] <= 0.22
-    if (not c["cascada_alc"] and c["close"] < c["open"] and c["prev_verdes"] >= 2
-            and c["en_techo15_v13"] and z_techo and c["rsi"] >= 66.0):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.55), ("MECHA_SUP", c["mecha_sup"] >= c["rango1"] * 0.16),
-                ("STOCH_GIRO", c["k"] >= 65 and c["k"] < c["k_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 2:
-            out.append(("VENTA", len(act), 3, 2, "M15S_TECHO+" + ",".join(act)))
-    if (not c["cascada_baj"] and c["close"] > c["open"] and c["prev_rojas"] >= 2
-            and c["en_piso15_v13"] and z_piso and c["rsi"] <= 34.0):
-        crit = [("CUERPO", c["cuerpo1"] >= c["cuerpo2"] * 0.55), ("MECHA_INF", c["mecha_inf"] >= c["rango1"] * 0.16),
-                ("STOCH_GIRO", c["k"] <= 35 and c["k"] > c["k_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 2:
-            out.append(("COMPRA", len(act), 3, 2, "M15S_PISO+" + ",".join(act)))
-    return out
-
-
-# ---------------------------- FAMILIA TREND -------------------------------
-def _trend(c, tf):
-    out = []
-    adx_ok = c["adx5"] >= 25.0
-    rsi_c, rsi_v = 40.0 <= c["rsi"] <= 55.0, 45.0 <= c["rsi"] <= 60.0
-    vela_c = c["close"] > c["open"] and c["prev_rojas"] >= 1
-    vela_v = c["close"] < c["open"] and c["prev_verdes"] >= 1
-    if tf == "M5":
-        alc, baj, d_t, d_p, etq = c["tend5_alc"], c["tend5_baj"], c["dist_techo5"], c["dist_piso5"], "TRM5"
-    else:
-        alc = c["tend15_alc"] and c["tend5_alc"]
-        baj = c["tend15_baj"] and c["tend5_baj"]
-        d_t, d_p, etq = c["dist_techo15"], c["dist_piso15"], "TRM15"
-    if alc and adx_ok and rsi_c and vela_c and d_t >= 0.30:
-        act = [n for n, ok in [("MACD+", c["macd_hist"] > c["macd_hist_prev"]), ("STOCH+", c["k"] > c["d"]),
-                               ("EMA21", c["close"] > c["ema21"]), ("EMA10_5m", c["close"] > c["ema10_5m"]),
-                               ("ADX_UP", c["adx5"] >= c["adx5_prev"])] if ok]
-        if len(act) >= 3:
-            out.append(("COMPRA", len(act), 5, 3, etq + "_UP+" + ",".join(act)))
-    if baj and adx_ok and rsi_v and vela_v and d_p >= 0.30:
-        act = [n for n, ok in [("MACD-", c["macd_hist"] < c["macd_hist_prev"]), ("STOCH-", c["k"] < c["d"]),
-                               ("EMA21", c["close"] < c["ema21"]), ("EMA10_5m", c["close"] < c["ema10_5m"]),
-                               ("ADX_UP", c["adx5"] >= c["adx5_prev"])] if ok]
-        if len(act) >= 3:
-            out.append(("VENTA", len(act), 5, 3, etq + "_DN+" + ",".join(act)))
-    return out
-
-
-def set_tr_m5(c, hora):
-    return _trend(c, "M5")
-
-
-def set_tr_m15(c, hora):
-    return _trend(c, "M15")
-
-
-# ------------------------- SETS NUEVOS (N1 a N4) --------------------------
 def set_n1(c, hora):
-    """N1: reversion en Bandas de Bollinger(20,2) M1 con vela de rechazo (martillo / envolvente)."""
     out = []
+    if c["adx5"] >= ADX_MAX_RANGO:
+        return out
     if (not c["cascada_baj"]) and c["toca_bb_low"] and (c["hammer"] or c["engulf_alc"]):
         crit = [("BB_TOQUE", True), ("RECHAZO", True),
                 ("RSI_BAJO", c["rsi"] <= 35.0 or c["rsi_prev"] <= 30.0),
                 ("STOCH_GIRO", c["k"] <= 30 and c["k"] > c["k_prev"]),
-                ("ADX_BAJO", c["adx5"] < 30.0),
+                ("ADX_RANGO", c["adx5"] < ADX_MAX_RANGO),
                 ("MURO", c["en_piso5"] or c["pos_canal60"] <= 0.25)]
         act = [n for n, ok in crit if ok]
         if len(act) >= 4:
             out.append(("COMPRA", len(act), 6, 4, "N1_BB_UP+" + ",".join(act)))
+
     if (not c["cascada_alc"]) and c["toca_bb_up"] and (c["star"] or c["engulf_baj"]):
         crit = [("BB_TOQUE", True), ("RECHAZO", True),
                 ("RSI_ALTO", c["rsi"] >= 65.0 or c["rsi_prev"] >= 70.0),
                 ("STOCH_GIRO", c["k"] >= 70 and c["k"] < c["k_prev"]),
-                ("ADX_BAJO", c["adx5"] < 30.0),
+                ("ADX_RANGO", c["adx5"] < ADX_MAX_RANGO),
                 ("MURO", c["en_techo5"] or c["pos_canal60"] >= 0.75)]
         act = [n for n, ok in crit if ok]
         if len(act) >= 4:
@@ -860,53 +641,10 @@ def set_n1(c, hora):
     return out
 
 
-def set_n2(c, hora):
-    """N2: entrada en retroceso de Fibonacci 38.2%-61.8% a favor de la tendencia M5/M15."""
-    out = []
-    if c["fib_up_ok"] and c["adx5"] >= 20.0 and c["close"] > c["open"] and c["prev_rojas"] >= 1:
-        crit = [("FIBO", True), ("CONF", True), ("TEND_M5", c["tend5_alc"]), ("TEND_M15", c["tend15_alc"]),
-                ("RSI_ZONA", 35.0 <= c["rsi"] <= 58.0), ("MACD+", c["macd_hist"] > c["macd_hist_prev"]),
-                ("STOCH+", c["k"] > c["d"] and c["k"] <= 70)]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 5:
-            out.append(("COMPRA", len(act), 7, 5, f"N2_FIB_UP({c['fib_ratio']:.2f})+" + ",".join(act)))
-    if c["fib_dn_ok"] and c["adx5"] >= 20.0 and c["close"] < c["open"] and c["prev_verdes"] >= 1:
-        crit = [("FIBO", True), ("CONF", True), ("TEND_M5", c["tend5_baj"]), ("TEND_M15", c["tend15_baj"]),
-                ("RSI_ZONA", 42.0 <= c["rsi"] <= 65.0), ("MACD-", c["macd_hist"] < c["macd_hist_prev"]),
-                ("STOCH-", c["k"] < c["d"] and c["k"] >= 30)]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 5:
-            out.append(("VENTA", len(act), 7, 5, f"N2_FIB_DN({c['fib_ratio']:.2f})+" + ",".join(act)))
-    return out
-
-
-def set_n3(c, hora):
-    """N3: ruptura del canal Donchian(20) tras compresion de Bollinger, con pila de EMAs y ADX."""
-    out = []
-    if c["rompe_don_up"] and c["adx5"] >= 22.0:
-        crit = [("DON_BREAK", True), ("SQUEEZE", c["sq_rank"] <= 0.30),
-                ("EMA_STACK", c["close"] > c["ema9"] > c["ema21"] > c["ema50"]),
-                ("ADX", c["adx5"] >= 22.0),
-                ("CUERPO", c["cuerpo1"] >= 0.6 * c["rango1"] and c["sin_vela_gigante"]),
-                ("SIN_MURO", c["dist_techo5"] >= 0.30), ("MACD+", c["macd_hist"] > c["macd_hist_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 5:
-            out.append(("COMPRA", len(act), 7, 5, "N3_DON_UP+" + ",".join(act)))
-    if c["rompe_don_dn"] and c["adx5"] >= 22.0:
-        crit = [("DON_BREAK", True), ("SQUEEZE", c["sq_rank"] <= 0.30),
-                ("EMA_STACK", c["close"] < c["ema9"] < c["ema21"] < c["ema50"]),
-                ("ADX", c["adx5"] >= 22.0),
-                ("CUERPO", c["cuerpo1"] >= 0.6 * c["rango1"] and c["sin_vela_gigante"]),
-                ("SIN_MURO", c["dist_piso5"] >= 0.30), ("MACD-", c["macd_hist"] < c["macd_hist_prev"])]
-        act = [n for n, ok in crit if ok]
-        if len(act) >= 5:
-            out.append(("VENTA", len(act), 7, 5, "N3_DON_DN+" + ",".join(act)))
-    return out
-
-
 def set_n4(c, hora):
-    """N4: soporte/resistencia M15 o M5 + martillo o envolvente + giro de Stochastic."""
     out = []
+    if c["adx5"] >= ADX_MAX_RANGO:
+        return out
     if (not c["cascada_baj"]) and (c["hammer"] or c["engulf_alc"]) and (c["en_piso15_50"] or c["en_piso5"]):
         crit = [("PATRON", True), ("MURO", True), ("MURO_M15", c["en_piso15_50"]), ("MURO_M5", c["en_piso5"]),
                 ("RSI_BAJO", c["rsi"] <= 42.0), ("STOCH_GIRO", c["k"] <= 40 and c["k"] > c["k_prev"]),
@@ -914,6 +652,7 @@ def set_n4(c, hora):
         act = [n for n, ok in crit if ok]
         if len(act) >= 5:
             out.append(("COMPRA", len(act), 7, 5, "N4_SR_UP+" + ",".join(act)))
+
     if (not c["cascada_alc"]) and (c["star"] or c["engulf_baj"]) and (c["en_techo15_50"] or c["en_techo5"]):
         crit = [("PATRON", True), ("MURO", True), ("MURO_M15", c["en_techo15_50"]), ("MURO_M5", c["en_techo5"]),
                 ("RSI_ALTO", c["rsi"] >= 58.0), ("STOCH_GIRO", c["k"] >= 60 and c["k"] < c["k_prev"]),
@@ -924,30 +663,42 @@ def set_n4(c, hora):
     return out
 
 
+def set_n2(c, hora):
+    out = []
+    if c["adx5"] < ADX_MIN_TENDENCIA:
+        return out
+    if c["fib_up_ok"] and c["close"] > c["open"] and c["prev_rojas"] >= 1:
+        crit = [("FIBO", True), ("CONF", True), ("TEND_M5", c["tend5_alc"]), ("TEND_M15", c["tend15_alc"]),
+                ("RSI_ZONA", 35.0 <= c["rsi"] <= 58.0), ("MACD+", c["macd_hist"] > c["macd_hist_prev"]),
+                ("STOCH+", c["k"] > c["d"] and c["k"] <= 70)]
+        act = [n for n, ok in crit if ok]
+        if len(act) >= 5:
+            out.append(("COMPRA", len(act), 7, 5, f"N2_FIB_UP({c['fib_ratio']:.2f})+" + ",".join(act)))
+
+    if c["fib_dn_ok"] and c["close"] < c["open"] and c["prev_verdes"] >= 1:
+        crit = [("FIBO", True), ("CONF", True), ("TEND_M5", c["tend5_baj"]), ("TEND_M15", c["tend15_baj"]),
+                ("RSI_ZONA", 42.0 <= c["rsi"] <= 65.0), ("MACD-", c["macd_hist"] < c["macd_hist_prev"]),
+                ("STOCH-", c["k"] < c["d"] and c["k"] >= 30)]
+        act = [n for n, ok in crit if ok]
+        if len(act) >= 5:
+            out.append(("VENTA", len(act), 7, 5, f"N2_FIB_DN({c['fib_ratio']:.2f})+" + ",".join(act)))
+    return out
+
+
 # ------------------------------ REGISTRO ----------------------------------
 SETS = {}
 
 
-def registrar_set(sid, familia, fn, desc, aprox=False):
-    SETS[sid] = {"familia": familia, "fn": fn, "desc": desc, "aprox": aprox}
+def registrar_set(sid, familia, fn, desc):
+    SETS[sid] = {"familia": familia, "fn": fn, "desc": desc}
 
 
-registrar_set("TD10*", "TEND", set_td10, "v10 APROX: TEND2 v12 + reglas estrictas V10+ (2 velas, ADX>=28 creciente, ruptura 6)", True)
-registrar_set("TD11*", "TEND", set_td11, "v11 RECONSTRUIDA: compra simetrica (ADX>=24, techo>=0.20, ruptura 4)", True)
-registrar_set("TD12", "TEND", set_td12, "v12: compra ADX>=28 creciente + ruptura 5 + techo>=0.30; venta ADX>=24; 5/8")
-registrar_set("TD13", "TEND", set_td13, "v13: 1-2 velas, ADX>=28 creciente, muro>=0.35, 4/5 sin puntos duplicados")
-registrar_set("RV11*", "REV", set_rv11, "v11 RECONSTRUIDA: REV5 muro M5 zona 0.30, sin extremo de canal, 3/3", True)
-registrar_set("RV-M5", "REV", set_rv_m5, "v12=v13: REV5 muro M5 0.45 o extremo canal, 2/3 (3/3 de 18 a 24h)")
-registrar_set("RV-M15L", "REV", set_rv_m15l, "v12 REV10 = REV15 v13: muro M15 0.80, RSI 62/38, 1/3")
-registrar_set("RV-M15S", "REV", set_rv_m15s, "v13 REV10: muro M15 2 toques 0.45, RSI 66/34, ADX<32, sin cascada, 2/3")
-registrar_set("TR-M5", "TREND", set_tr_m5, "v12=v13 TREND5: tendencia M5, ADX>=25, retroceso, 3/5")
-registrar_set("TR-M15", "TREND", set_tr_m15, "v12=v13 TREND10: tendencia M15+M5, muro M15, ADX>=25, 3/5")
-registrar_set("N1", "NEW", set_n1, "NUEVO N1: Bollinger(20,2) + martillo/envolvente + RSI/Stoch extremos, 4/6")
-registrar_set("N2", "NEW", set_n2, "NUEVO N2: retroceso Fibonacci 38-62% a favor de tendencia M5/M15, 5/7")
-registrar_set("N3", "NEW", set_n3, "NUEVO N3: ruptura Donchian(20) tras compresion Bollinger + pila EMA, 5/7")
-registrar_set("N4", "NEW", set_n4, "NUEVO N4: S/R M15-M5 + martillo/envolvente + giro Stoch, 5/7")
+registrar_set("N1", "RANGO", set_n1, "N1 FILTRADO (ADX<26): Bollinger(20,2) + rechazo + RSI/Stoch, 4/6 [5m]")
+registrar_set("RV-M5", "RANGO", set_rv_m5, "RV-M5 FILTRADO (ADX<26): muro M5 0.45 o canal, 2/3 (3/3 18-24h) [5m]")
+registrar_set("N4", "RANGO", set_n4, "N4 FILTRADO (ADX<26): S/R M15-M5 + rechazo + giro Stoch, 5/7 [2m]")
+registrar_set("N2", "TENDENCIA", set_n2, "N2 FILTRADO (ADX>=26): retroceso Fibonacci 38-62% a favor tendencia, 5/7 [10m/15m]")
 
-COMBOS = [(sid, dur) for sid, s in SETS.items() for dur in DURS[s["familia"]]]
+COMBOS = [(sid, dur) for sid in SETS for dur in DURS_POR_SET[sid]]
 
 _errores_set = set()
 
@@ -963,8 +714,6 @@ def evaluar_sets(c, hora):
                 _errores_set.add(sid)
                 print(f"Error evaluando set {sid}: {e}")
     return res
-
-
 # ------------------------------- TELEGRAM --------------------------------
 cola_tg = None
 
@@ -991,7 +740,7 @@ def _enviar_raw(texto):
                     espera = 5
                 time.sleep(min(int(espera) + 1, 60))
                 continue
-            if e.code == 400 and "parse_mode" in datos:       # HTML mal formado: reenviar como texto plano
+            if e.code == 400 and "parse_mode" in datos:
                 datos = {"chat_id": CHAT_ID, "text": html.unescape(re.sub(r"<[^>]+>", "", texto))}
                 continue
             print("Error Telegram HTTP", e.code)
@@ -1003,7 +752,6 @@ def _enviar_raw(texto):
 
 
 def enviar(texto):
-    """Pone el mensaje en cola (el trabajador de Telegram respeta los limites de envio)."""
     print(texto)
     if cola_tg is not None:
         cola_tg.put_nowait(texto)
@@ -1037,6 +785,8 @@ tareas_audit = set()
 estado_sucio = False
 PUNTO = PUNTO_EQUILIBRIO / 100.0
 
+demo_stats = {"abiertas": 0, "ganadas": 0, "perdidas": 0}
+
 
 def marcar_sucio():
     global estado_sucio
@@ -1055,6 +805,7 @@ def guardar_estado():
             "guardado": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "acum": {_k(k): v for k, v in acum.items()},
             "lotes": {_k(k): v for k, v in lotes.items() if v["filas"]},
+            "demo_stats": demo_stats,
         }
         tmp = ESTADO_ARCH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1089,22 +840,23 @@ def cargar_estado():
                 nuevo = base()
                 nuevo.update({kk: vv for kk, vv in v.items() if kk in nuevo})
                 destino[key] = nuevo
+    if "demo_stats" in data and isinstance(data["demo_stats"], dict):
+        demo_stats.update({k: v for k, v in data["demo_stats"].items() if k in demo_stats})
     total = sum(v["g"] + v["p"] for v in acum.values())
     print(f"Estado restaurado: {total} resultados acumulados.")
     return True
 
 
 def _git_push():
-    """GitHub Actions: sube el estado y el CSV al repositorio para que sobrevivan al relevo."""
     try:
         def git(*a):
             return subprocess.run(["git", *a], capture_output=True, text=True, timeout=90)
         git("config", "user.name", "radar-bot")
-        git("config", "user.email", "radar-bot@users.noreply.github.com")
+        git("config", "user.email", "radar-bot@https://github.com")
         git("add", ESTADO_ARCH, RESULTADOS_CSV)
-        r = git("commit", "-m", "estado v14 " + datetime.now(TZ).strftime("%d/%m %H:%M"))
+        r = git("commit", "-m", "estado v15 " + datetime.now(TZ).strftime("%d/%m %H:%M"))
         if r.returncode != 0:
-            return                                  # nada nuevo que subir
+            return
         git("pull", "--rebase", "--autostash")
         r = git("push")
         if r.returncode != 0:
@@ -1128,10 +880,6 @@ def hora(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%d/%m %H:%M:%S")
 
 
-def pip_de(activo):
-    return 0.01 if "JPY" in activo else 0.0001
-
-
 def calcular_z(g, total, p0):
     if total == 0:
         return 0.0
@@ -1149,11 +897,11 @@ def _csv_agregar(sid, dur, fila, inds):
         nuevo = not os.path.exists(RESULTADOS_CSV)
         with open(RESULTADOS_CSV, "a", encoding="utf-8") as f:
             if nuevo:
-                f.write("entrada,salida,activo,dir,set,familia,duracion,pts,req,res,pips,ctl,rsi,adx,indicadores\n")
+                f.write("entrada,salida,activo,categoria,dir,set,regimen,duracion,pts,req,res,pips,ctl,rsi,adx,indicadores\n")
             f.write(",".join(str(x) for x in (
-                hora(fila["te"]), hora(fila["ts"]), fila["a"], fila["d"], sid, SETS[sid]["familia"],
-                fmt_duracion(dur), fila["pts"], fila["req"], fila["res"], fila["mov"], fila["ctl"],
-                fila["rsi"], fila["adx"], inds.replace(",", ";"))) + "\n")
+                hora(fila["te"]), hora(fila["ts"]), fila["a"], categoria_activo(fila["a"]), fila["d"], sid,
+                SETS[sid]["familia"], fmt_duracion(dur), fila["pts"], fila["req"], fila["res"], fila["mov"],
+                fila["ctl"], fila["rsi"], fila["adx"], inds.replace(",", ";"))) + "\n")
     except Exception as e:
         print("No se pudo escribir el CSV:", e)
 
@@ -1167,7 +915,7 @@ def _linea(fila, sid, dur):
 ENCABEZADO = ("INICIO         FIN            ACTIVO     DIR SET     DUR    PTS  REQ  RES   PIPS CTL  RSI  ADX")
 
 
-def registrar_resultado(sid, dur, activo, direc, ts_ent, ts_sal, pts_txt, req_txt, res, mov, res_ctl, rsi_v, adx_v, inds):
+def registrar_resultado(sid, dur, activo, direc, ts_ent, ts_sal, pts_txt, req_txt, res, mov, res_ctl, rsi_v, adx_v, inds, con_orden_demo=False):
     if res == "EMP":
         return
     key = (sid, dur)
@@ -1183,6 +931,13 @@ def registrar_resultado(sid, dur, activo, direc, ts_ent, ts_sal, pts_txt, req_tx
             tabla["ctl_g"] += 1
         elif res_ctl == "LOS":
             tabla["ctl_p"] += 1
+
+    if con_orden_demo:
+        if res == "WIN":
+            demo_stats["ganadas"] += 1
+        else:
+            demo_stats["perdidas"] += 1
+
     fila = {"te": int(ts_ent), "ts": int(ts_sal), "a": activo, "d": direc[:3], "res": res,
             "mov": round(float(mov), 1), "ctl": res_ctl, "rsi": round(float(rsi_v), 1),
             "adx": round(float(adx_v), 1), "pts": pts_txt, "req": req_txt}
@@ -1207,9 +962,10 @@ def reportar_lote(key):
     z = calcular_z(lt["g"], tot, PUNTO)
     z_ac = calcular_z(ac["g"], a_tot, PUNTO)
 
-    por_dir, por_fr, por_pts = {}, {}, {}
+    por_dir, por_fr, por_pts, por_cat = {}, {}, {}, {}
     for f in lt["filas"]:
-        for dic, clave in ((por_dir, f["d"]), (por_fr, franja_horaria(f["te"])), (por_pts, f["pts"])):
+        for dic, clave in ((por_dir, f["d"]), (por_fr, franja_horaria(f["te"])),
+                           (por_pts, f["pts"]), (por_cat, categoria_activo(f["a"]))):
             dic.setdefault(clave, [0, 0])[0 if f["res"] == "WIN" else 1] += 1
 
     def resumen(dic):
@@ -1223,8 +979,8 @@ def reportar_lote(key):
         f"Ganadas &lt;= 2.5 pips: {lt['win_ajust']} | Holgadas: {lt['g'] - lt['win_ajust']}\n"
         f"Acumulado {sid} {fmt_duracion(dur)}: <b>{ac['g']}/{a_tot} ({100 * ac['g'] / a_tot:.1f}%)</b> "
         f"| Equilibrio {PUNTO_EQUILIBRIO}% | Z {z_ac:+.2f} | Lotes: {ac['lotes'] + 1}\n"
-        f"Por dirección: {resumen(por_dir)}\n"
-        f"Por PTS: {resumen(por_pts)}\n"
+        f"Por mercado: {resumen(por_cat)}\n"
+        f"Por dirección: {resumen(por_dir)} | Por PTS: {resumen(por_pts)}\n"
         f"Por horario: {resumen(por_fr)}"
     )
     filas = [html.escape(_linea(f, sid, dur)) for f in lt["filas"]]
@@ -1235,29 +991,24 @@ def reportar_lote(key):
 
 
 def texto_matriz():
-    bloques = []
-    titulos = {"TEND": "TEND", "REV": "REV", "TREND": "TREND", "NEW": "NUEVOS N1-N4"}
-    for fam in ("TEND", "REV", "TREND", "NEW"):
-        sids = [sid for sid, s in SETS.items() if s["familia"] == fam]
-        if not sids:
+    lineas = ["SET (DUR)".ljust(14) + "REGIMEN".ljust(11) + "ACIERTO".rjust(14) + "Z-SCORE".rjust(10)]
+    for sid, dur in COMBOS:
+        ac = acum[(sid, dur)]
+        t = ac["g"] + ac["p"]
+        etq = f"{sid} {fmt_duracion(dur)}".ljust(14)
+        reg = SETS[sid]["familia"].ljust(11)
+        if t == 0:
+            lineas.append(etq + reg + "-".rjust(14) + "-".rjust(10))
             continue
-        durs = DURS[fam]
-        lineas = ["SET".ljust(8) + "".join(fmt_duracion(d).rjust(13) for d in durs)]
-        for sid in sids:
-            celdas = []
-            for d in durs:
-                ac = acum[(sid, d)]
-                t = ac["g"] + ac["p"]
-                if t == 0:
-                    celdas.append("-".rjust(13))
-                    continue
-                pct = 100 * ac["g"] / t
-                marca = "▲" if (t >= 30 and pct >= PUNTO_EQUILIBRIO) else " "
-                celdas.append(f"{ac['g']}/{t} {pct:.0f}%{marca}".rjust(13))
-            lineas.append(sid.ljust(8) + "".join(celdas))
-        bloques.append(f"📈 <b>MATRIZ {titulos[fam]}</b> (ganadas/total %) | equilibrio {PUNTO_EQUILIBRIO}% | "
-                       f"▲ = sobre equilibrio con 30+ señales\n<pre>" + html.escape("\n".join(lineas)) + "</pre>")
-    return bloques
+        pct = 100 * ac["g"] / t
+        z_ac = calcular_z(ac["g"], t, PUNTO)
+        marca = "▲" if (t >= 20 and pct >= PUNTO_EQUILIBRIO) else " "
+        lineas.append(etq + reg + f"{ac['g']}/{t} {pct:.1f}%{marca}".rjust(14) + f"{z_ac:+.2f}".rjust(10))
+    demo_tot = demo_stats["ganadas"] + demo_stats["perdidas"]
+    demo_txt = (f"DEMO: {demo_stats['ganadas']}G/{demo_stats['perdidas']}P "
+                f"({100 * demo_stats['ganadas'] / demo_tot:.1f}%)" if demo_tot else f"DEMO: {demo_stats['abiertas']} abiertas")
+    return [f"📈 <b>RESUMEN {VERSION_ESTRATEGIA}</b> | equilibrio {PUNTO_EQUILIBRIO}% | {demo_txt}\n<pre>"
+            + html.escape("\n".join(lineas)) + "</pre>"]
 
 
 def enviar_matriz():
@@ -1266,10 +1017,10 @@ def enviar_matriz():
 
 
 # --------------------------- AUDITORIA POR PRECIO ------------------------
-async def auditar_multi(api, sid, activo, direc, pts_txt, req_txt, inds, precio, ts_ent, rsi_v, adx_v):
+async def auditar_multi(api, sid, activo, direc, pts_txt, req_txt, inds, precio, ts_ent, rsi_v, adx_v, durs_con_demo):
     pip = pip_de(activo)
     dir_ctl = "COMPRA" if os.urandom(1)[0] % 2 == 0 else "VENTA"
-    for dur in DURS[SETS[sid]["familia"]]:
+    for dur in DURS_POR_SET[sid]:
         try:
             espera = ts_ent + dur - time.time()
             if espera > 0:
@@ -1281,7 +1032,7 @@ async def auditar_multi(api, sid, activo, direc, pts_txt, req_txt, inds, precio,
             res = "EMP" if abs(mov) < 1e-9 else ("WIN" if mov > 0 else "LOS")
             res_ctl = "WIN" if mov_ctl > 0 else ("LOS" if mov_ctl < 0 else "EMP")
             registrar_resultado(sid, dur, activo, direc, ts_ent, ts_sal, pts_txt, req_txt, res, mov, res_ctl,
-                                rsi_v, adx_v, inds)
+                                rsi_v, adx_v, inds, con_orden_demo=(dur in durs_con_demo))
         except Exception as e:
             print(f"Error auditando {activo} [{sid} {dur}]: {e}")
 
@@ -1296,7 +1047,7 @@ def set_disponible(activo, sid):
     return bloqueos.get((activo, sid), 0.0) <= time.time()
 
 
-# --------------------------- ORDENES DEMO (OPCIONAL) ---------------------
+# --------------------------- ORDENES DEMO --------------------------------
 def ssid_es_demo():
     return ('"isDemo":1' in SSID) or ('"isDemo": 1' in SSID)
 
@@ -1304,22 +1055,28 @@ def ssid_es_demo():
 async def abrir_demo(api, activo, direc, dur):
     if not ssid_es_demo():
         print("Orden demo bloqueada: el SSID no es de cuenta demo.")
-        return
+        return False
     try:
         if direc == "COMPRA":
             await asyncio.wait_for(api.buy(activo, MONTO_DEMO, int(dur)), 10)
         else:
             await asyncio.wait_for(api.sell(activo, MONTO_DEMO, int(dur)), 10)
+        demo_stats["abiertas"] += 1
+        marcar_sucio()
+        return True
     except Exception as e:
-        print(f"Error abriendo orden demo {activo} {dur}: {str(e)[:60]}")
+        print(f"Error abriendo orden demo {activo} {dur}: {str(e)[:80]}")
+        return False
 
 
 # --------------------------------- BUCLE ---------------------------------
 async def procesar_minuto(api, dt_perth):
     ahora = time.time()
-    for activo in PARES_OTC:
+    for activo in TODOS_ACTIVOS:
         await asyncio.sleep(0)
         if activo in activos_invalidos:
+            continue
+        if not horario_permitido(dt_perth, activo):
             continue
         pay = payouts_cache.get(activo, 0)
         if pay < PAYOUT_MIN:
@@ -1327,7 +1084,7 @@ async def procesar_minuto(api, dt_perth):
         df1 = obtener_df_m1(activo, True)
         if df1.empty or ahora - df1["time"].iloc[-1] > 150:
             continue
-        c = calcular_otc(activo, df1, obtener_df_m5_cerradas(activo), obtener_df_m15_cerradas(activo))
+        c = calcular_indicadores(activo, df1, obtener_df_m5_cerradas(activo), obtener_df_m15_cerradas(activo))
         if c is None:
             continue
         senales = [s for s in evaluar_sets(c, dt_perth.hour) if set_disponible(activo, s[0])]
@@ -1336,20 +1093,28 @@ async def procesar_minuto(api, dt_perth):
         precio = await precio_actual(api, activo)
         ts = int(time.time())
         grupos = {}
+        ordenes_ejecutadas = []
         for sid, direc, pts, max_pts, req, inds in senales:
             bloqueos[(activo, sid)] = time.time() + LOCK_SEG
-            lanzar_audit(auditar_multi(api, sid, activo, direc, f"{pts}/{max_pts}", f"{req}/{max_pts}",
-                                       inds, precio, ts, c["rsi"], c["adx5"]))
+            durs_con_demo = set()
             if ABRIR_ORDENES_DEMO:
-                for dur in DURS[SETS[sid]["familia"]]:
+                for dur in DURS_POR_SET[sid]:
                     if (sid, dur) in ORDENES_DEMO_COMBOS:
-                        await abrir_demo(api, activo, direc, dur)
+                        ok = await abrir_demo(api, activo, direc, dur)
+                        if ok:
+                            durs_con_demo.add(dur)
+                            ordenes_ejecutadas.append(f"{sid} {fmt_duracion(dur)}")
+            lanzar_audit(auditar_multi(api, sid, activo, direc, f"{pts}/{max_pts}", f"{req}/{max_pts}",
+                                       inds, precio, ts, c["rsi"], c["adx5"], durs_con_demo))
             grupos.setdefault(direc, []).append(f"{sid} {pts}/{max_pts}")
         if MENSAJE_ENTRADA:
+            regimen_txt = "RANGO" if c["adx5"] < ADX_MAX_RANGO else "TENDENCIA"
+            cat = categoria_activo(activo)
+            demo_badge = f" | 💰 DEMO: {', '.join(ordenes_ejecutadas)}" if ordenes_ejecutadas else ""
             for direc, lista in grupos.items():
-                enviar(f"📡 <b>{html.escape(activo)} {direc}</b> {datetime.fromtimestamp(ts, TZ).strftime('%H:%M:%S')} "
-                       f"| RSI {c['rsi']:.1f} | ADX(5m) {c['adx5']:.1f} | Payout {pay}%\n"
-                       f"Sets: {html.escape(', '.join(lista))}")
+                enviar(f"📡 <b>[{cat}] {html.escape(activo)} {direc}</b> {datetime.fromtimestamp(ts, TZ).strftime('%H:%M:%S')} "
+                       f"| {regimen_txt} ADX {c['adx5']:.1f} | RSI {c['rsi']:.1f} | Payout {pay}%\n"
+                       f"Sets: {html.escape(', '.join(lista))}{html.escape(demo_badge)}")
 
 
 async def main():
@@ -1379,20 +1144,21 @@ async def main():
     await asyncio.gather(*(descargar_historial_inicial(api, a) for a in TODOS_ACTIVOS))
     asyncio.create_task(tarea_actualizar_payouts(api))
     asyncio.create_task(tarea_persistencia())
-    for a in TODOS_ACTIVOS:
-        if a not in activos_invalidos:
-            asyncio.create_task(escuchar_activo(api, a))
+    validos = [a for a in TODOS_ACTIVOS if a not in activos_invalidos]
+    for a in validos:
+        asyncio.create_task(escuchar_activo(api, a))
 
     if ABRIR_ORDENES_DEMO:
-        modo_txt = ("ORDENES DEMO en " + str(len(ORDENES_DEMO_COMBOS)) + " combinaciones + simulacion por precio"
+        modo_txt = (f"ORDENES DEMO CONTINUAS (${MONTO_DEMO:.2f}/op en {len(ORDENES_DEMO_COMBOS)} combos)"
                     if ssid_es_demo() else "⛔ SSID no es demo: SOLO simulacion por precio")
     else:
         modo_txt = "SIMULACION por precio (sin ordenes)"
     total_prev = sum(v["g"] + v["p"] for v in acum.values())
     enviar(f"🤖 <b>Radar {VERSION_ESTRATEGIA} activo</b> | {modo_txt}\n"
-           f"• Sets: {len(SETS)} | Tablas (set x duración): {len(COMBOS)} | Lote: {LOTE}\n"
-           f"• Resultados restaurados del reinicio anterior: <b>{total_prev}</b>" + ("" if restaurado else " (arranque limpio)") + "\n"
-           f"• Payout mín: {PAYOUT_MIN}% | Equilibrio: {PUNTO_EQUILIBRIO}% | Bloqueo por (par, set): {LOCK_SEG}s")
+           f"• Activos reales válidos en broker: <b>{len(validos)}/{len(TODOS_ACTIVOS)}</b> (0% OTC)\n"
+           f"• RANGO (ADX&lt;26): N1(5m), RV-M5(5m), N4(2m) | TENDENCIA (ADX&gt;=26): N2(10m,15m)\n"
+           f"• Resultados restaurados: <b>{total_prev}</b>" + ("" if restaurado else " (arranque limpio)") + "\n"
+           f"• Payout mín: {PAYOUT_MIN}% | Equilibrio: {PUNTO_EQUILIBRIO}% | Pausa diaria: 10:00-14:30 AWST")
     await asyncio.sleep(30)
     enviar_matriz()
 
