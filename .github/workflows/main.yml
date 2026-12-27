@@ -1,4 +1,4 @@
-name: Bot cuenta realv11 OTC 24h
+name: Bot cuenta real v16
 on:
   schedule:
     - cron: '0 */6 * * *'
@@ -7,7 +7,8 @@ on:
 concurrency:
   group: bot-v11
   cancel-in-progress: false
-
+permissions:
+  contents: write
 jobs:
   ejecutar-bot:
     runs-on: ubuntu-latest
@@ -22,6 +23,6 @@ jobs:
       - name: Ejecutar bot
         run: python3 -u radar_nube.py
         env:
-          PO_SSID_REAL: ${{ secrets.PO_SSID_real }}
+          PO_SSID: ${{ secrets.PO_SSID_real }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
