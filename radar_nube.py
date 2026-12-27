@@ -23,8 +23,9 @@ except ImportError:
 # ==============================================================================
 VERSION_BOT = "v16_matriz_hibrida"
 SSID = (os.environ.get("PO_SSID") or r'PEGA_AQUI_TU_SSID').strip()
-TG_TOKEN = (os.environ.get("TG_TOKEN") or "").strip()
-TG_CHAT_ID = (os.environ.get("TG_CHAT_ID") or "").strip()
+TG_TOKEN = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
+TG_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+
 
 # Modo de mercado: False = Solo Mercado Real (0% OTC) | True = Permitir OTC (fines de semana)
 PERMITIR_OTC = os.environ.get("PERMITIR_OTC", "false").lower() == "true"
