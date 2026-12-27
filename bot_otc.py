@@ -1,3 +1,4 @@
+,n
 # -*- coding: utf-8 -*-
 """
 Radar v15_regulado_demo -> MERCADO REAL MULTI-ACTIVO + SELECTOR ADX + EJECUCION CONTINUA EN DEMO
