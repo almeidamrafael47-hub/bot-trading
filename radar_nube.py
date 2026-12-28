@@ -36,7 +36,7 @@ PARES = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "
          "CADJPY", "CHFJPY", "EURGBP", "EURAUD", "EURCAD", "EURCHF", "GBPAUD", "GBPCAD", "GBPCHF",
          "AUDCAD", "AUDCHF"]
 PRIORIDAD = {"RV-M5": 1, "N1": 2, "N2": 3, "TD12": 4, "N3": 5}
-DURACIONES = {"RV-M5": [300], "N1": [300, 900], "N2": [600, 900], "TD12": [120], "N3": [300, 900]}
+DURACIONES = {"RV-M5": [300], "N1": [300], "N2": [600], "TD12": [120], "N3": [300]}
 
 
 def _post(texto):
@@ -56,8 +56,8 @@ async def avisar(texto):
 
 
 # ------------------------------- INDICADORES -------------------------------
-def indicadores(df):
-    if df is None or len(df) < 60:
+def indicadores(df, minimo=35):
+    if df is None or len(df) < minimo:
         return None
     c, h, l, o = (df[x].astype(float) for x in ("close", "high", "low", "open"))
     suave = lambda s: s.ewm(alpha=1 / 14, adjust=False).mean()
@@ -152,29 +152,80 @@ def pasa_vetos(s, ahora_utc):
 
 
 # --------------------------------- DATOS -----------------------------------
-async def velas(api, activo, periodo, historial):
-    """Devuelve solo velas cerradas, o None si no hay datos recientes."""
-    try:
-        datos = await asyncio.wait_for(api.get_candles(activo, periodo, historial), 20)
-        df = pd.DataFrame(datos).drop_duplicates("time").sort_values("time")
-        df = df[df["time"].astype(float) < int(time.time()) // periodo * periodo]
-        if df.empty or time.time() - float(df["time"].iloc[-1]) > periodo * 2 + 30:
-            return None
-        return df.reset_index(drop=True)
-    except Exception as e:
-        print(f"Sin velas {activo}: {type(e).__name__}")
+# Igual que en v15: precio en vivo (subscribe_symbol) y el historial como ayuda.
+MAX_VELAS = 300
+buckets = {(a, p): {} for a in PARES for p in (60, 300)}
+ultimo_precio = {}
+
+
+def _recortar(b):
+    for viejo in sorted(b)[:-MAX_VELAS]:
+        del b[viejo]
+
+
+def _tick(activo, ts, px):
+    ultimo_precio[activo] = (px, time.time())
+    for periodo in (60, 300):
+        b = buckets[(activo, periodo)]
+        t = int(ts) // periodo * periodo
+        if t not in b:
+            b[t] = {"time": t, "open": px, "high": px, "low": px, "close": px}
+            _recortar(b)
+        else:
+            v = b[t]
+            v["high"], v["low"], v["close"] = max(v["high"], px), min(v["low"], px), px
+
+
+async def escuchar(api, activo):
+    while True:
+        try:
+            async for tick in await api.subscribe_symbol(activo):
+                px = float(tick.get("price") or tick.get("close") or tick.get("value"))
+                ts = float(tick.get("time") or tick.get("timestamp") or time.time())
+                _tick(activo, ts / 1000 if ts > 1e12 else ts, px)
+        except Exception as e:
+            print(f"Sin precio en vivo {activo}: {type(e).__name__}")
+        await asyncio.sleep(5)
+
+
+async def cargar_historial(api):
+    """Si el historial no responde, vuelve a intentarlo cada 10 minutos."""
+    while not await _historial(api):
+        await asyncio.sleep(600)
+
+
+async def _historial(api):
+    fallos = 0
+    for activo in PARES:
+        for periodo, segundos in ((60, 18000), (300, 60000)):
+            try:
+                datos = await asyncio.wait_for(api.get_candles(activo, periodo, segundos), 20)
+                for v in datos:
+                    fila = {k: float(v[k]) for k in ("open", "high", "low", "close")}
+                    fila["time"] = int(float(v["time"]))
+                    buckets[(activo, periodo)].setdefault(fila["time"], fila)
+                _recortar(buckets[(activo, periodo)])
+                fallos = 0
+            except Exception:
+                fallos += 1
+            if fallos >= 4:
+                print("El historial no responde: las velas se arman en vivo.")
+                return False
+    return True
+
+
+def velas(activo, periodo):
+    """Velas cerradas, o None si no hay datos recientes."""
+    b = buckets[(activo, periodo)]
+    cerradas = [b[t] for t in sorted(b) if t < int(time.time()) // periodo * periodo]
+    if not cerradas or time.time() - cerradas[-1]["time"] > periodo * 2 + 30:
         return None
+    return pd.DataFrame(cerradas)
 
 
 async def precio(api, activo):
-    try:
-        datos = await asyncio.wait_for(api.get_candles(activo, 60, 180), 10)
-        ultima = max(datos, key=lambda v: float(v["time"]))
-        if time.time() - float(ultima["time"]) > 90:
-            return None
-        return float(ultima["close"])
-    except Exception:
-        return None
+    px, visto = ultimo_precio.get(activo, (None, 0))
+    return px if time.time() - visto <= 15 else None
 
 
 async def pago(api, activo):
@@ -302,6 +353,8 @@ async def main():
                 await avisar(texto)
         abiertas.remove(op)
 
+    fondo = [asyncio.create_task(escuchar(api, a)) for a in PARES]
+    fondo.append(asyncio.create_task(cargar_historial(api)))
     tareas = set()
     ult_subida = time.time()
     desde = dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -321,14 +374,17 @@ async def main():
             await asyncio.to_thread(subir)
         utc = dt.datetime.fromtimestamp(ahora, dt.timezone.utc)
 
-        datos = await asyncio.gather(*(velas(api, a, 60, 18000) for a in PARES))
-        senales = []
-        for activo, df in zip(PARES, datos):
-            m = indicadores(df)
+        senales, listos = [], 0
+        for activo in PARES:
+            m = indicadores(velas(activo, 60))
             if not m:
                 continue
-            m5 = indicadores(await velas(api, activo, 300, 60000)) if utc.minute % 5 == 0 else None
+            listos += 1
+            m5 = indicadores(velas(activo, 300), 22) if utc.minute % 5 == 0 else None
             senales += [s for s in motores(activo, m, m5) if pasa_vetos(s, utc)]
+        if utc.minute % 5 == 0:
+            n = max(len(buckets[(a, 60)]) for a in PARES)
+            print(f"{dt.datetime.now(TZ):%H:%M} | pares analizando: {listos}/{len(PARES)} | velas M1: {n}")
 
         for s in sorted(senales, key=lambda x: PRIORIDAD[x["set"]]):
             a = s["activo"]
