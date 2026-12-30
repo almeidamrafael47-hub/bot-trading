@@ -1,522 +1,429 @@
+# -*- coding: utf-8 -*-
+"""Radar v16_matriz_hibrida (corregido). DEMO o REAL segun el SSID. SIN LIMITE DE PERDIDAS.
+Resultados en resultados_v16_real.csv (se conservan al reiniciar en el mismo equipo)."""
 import asyncio
-import datetime
+import csv
+import datetime as dt
 import json
 import math
 import os
+import subprocess
 import time
 import urllib.request
-from collections import defaultdict
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 try:
     from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
-    TIENE_PO_LIB = True
 except ImportError:
-    TIENE_PO_LIB = False
+    PocketOptionAsync = None
 
-# ==============================================================================
-# 1. CONFIGURACIÓN GENERAL Y VARIABLES DE ENTORNO (GITHUB SECRETS)
-# ==============================================================================
-VERSION_BOT = "v16.1_ventana_dorada"
-SSID = (os.environ.get("PO_SSID") or "").strip()
-TG_TOKEN = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
-TG_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+VERSION = "v16.1_ventana_dorada"
+TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TZ = ZoneInfo("Australia/Perth")
 
-# False = Solo Mercado Real (0% OTC) | True = Permitir OTC (fines de semana)
-PERMITIR_OTC = os.environ.get("PERMITIR_OTC", "false").lower() == "true"
+MONTO = 5000                # <-- IMPORTE DE CADA OPERACION, en la moneda de tu cuenta
+PAYOUT_MIN = 80
+EQUILIBRIO = 100 / (1 + PAYOUT_MIN / 100)
+LOTE = 10
+ARCHIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resultados_v16_real.csv")
+CAMPOS = ["inicio", "activo", "set", "dir", "dur", "res", "entrada", "salida", "payout", "rsi", "adx", "orden"]
 
-# Parámetros estadísticos y de ejecución
-PAYOUT_MINIMO = 80.0
-EQUILIBRIO_PCT = round(100.0 / (1.0 + (PAYOUT_MINIMO / 100.0)), 1)  # 55.6%
-TAMANO_LOTE = 10
-HORAS_EJECUCION_MAX = 5.5
+PARES = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "AUDJPY",
+         "CADJPY", "CHFJPY", "EURGBP", "GBPAUD", "GBPCAD", "AUDCAD"]
+PARES_N1 = {"EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF", "EURJPY", "EURGBP", "AUDJPY", "AUDUSD", "CADJPY"}
+PRIORIDAD = {"RV-M5": 1, "N1": 2, "N2": 3, "TD12": 4}
+DURACIONES = {"RV-M5": [300], "N1": [300], "N2": [600], "TD12": [120]}
 
-# Lista general de pares líquidos
-PARES_BASE = [
-    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF",
-    "EURJPY", "GBPJPY", "AUDJPY", "CADJPY", "CHFJPY",
-    "EURGBP", "GBPAUD", "GBPCAD", "AUDCAD"
-]
 
-# Pares líquidos permitidos específicamente para N1 (excluye AUDCHF y GBPCAD)
-PARES_LIQUIDOS_N1 = {
-    "EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF",
-    "EURJPY", "EURGBP", "AUDJPY", "AUDUSD", "CADJPY"
-}
+def _post(texto):
+    url = "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage"
+    datos = json.dumps({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
+    req = urllib.request.Request(url, data=datos, headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=10)
 
-PRIORIDAD_SETS = {
-    "RV-M5": 1,
-    "N1": 2,
-    "N2": 3,
-    "TD12": 4,
-}
 
-DURACIONES_ACTIVAS = {
-    "RV-M5": ["5m"],
-    "N1": ["5m"],
-    "N2": ["10m"],
-    "TD12": ["2m"],
-}
-
-SEGUNDOS_DURACION = {
-    "2m": 120,
-    "5m": 300,
-    "10m": 600,
-    "15m": 900,
-}
-
-# ==============================================================================
-# 2. UTILIDADES DE TELEGRAM Y ESTADÍSTICA
-# ==============================================================================
-def enviar_telegram(texto: str):
+async def avisar(texto):
     print(texto)
-    if not TG_TOKEN or not TG_CHAT_ID:
-        return
-    base_tg = "https://" + "api.telegram.org" + "/bot"
-    url = f"{base_tg}{TG_TOKEN}/sendMessage"
-    bloques = [texto[i:i + 3900] for i in range(0, len(texto), 3900)]
-    for bloque in bloques:
+    if TG_TOKEN and TG_CHAT:
         try:
-            payload = json.dumps({"chat_id": TG_CHAT_ID, "text": bloque}).encode("utf-8")
-            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=10)
+            await asyncio.to_thread(_post, texto)
         except Exception as e:
-            print(f"[Error Telegram] {e}")
+            print("Error Telegram:", type(e).__name__)
 
-def calcular_z_score(ganadas: int, total_validas: int, p0: float = 0.556) -> float:
-    if total_validas == 0:
-        return 0.0
-    p_hat = ganadas / total_validas
-    se = math.sqrt((p0 * (1.0 - p0)) / total_validas)
-    return (p_hat - p0) / se if se > 0 else 0.0
 
-def obtener_pip_size(activo: str) -> float:
-    return 0.01 if "JPY" in activo.upper() else 0.0001
-
-# ==============================================================================
-# 3. CÁLCULO DE INDICADORES TÉCNICOS (VELAS M1 Y M5)
-# ==============================================================================
-def calcular_indicadores(df: pd.DataFrame) -> dict | None:
-    if df is None or len(df) < 35:
+# ------------------------------- INDICADORES -------------------------------
+def indicadores(df, minimo=35):
+    if df is None or len(df) < minimo:
         return None
-
-    close = df["close"].astype(float)
-    high = df["high"].astype(float)
-    low = df["low"].astype(float)
-    open_p = df["open"].astype(float)
-
-    # 1. RSI (14)
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi_series = 100 - (100 / (1 + rs))
-    rsi = float(rsi_series.iloc[-1]) if not np.isnan(rsi_series.iloc[-1]) else 50.0
-
-    # 2. ADX (14)
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
-
-    up_move = high - high.shift(1)
-    down_move = low.shift(1) - low
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
-    plus_di = 100 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr)
-    minus_di = 100 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr)
-    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan))
-    adx_series = dx.ewm(alpha=1 / 14, adjust=False).mean()
-    adx = float(adx_series.iloc[-1]) if not np.isnan(adx_series.iloc[-1]) else 20.0
-    adx_prev = float(adx_series.iloc[-2]) if len(adx_series) > 1 and not np.isnan(adx_series.iloc[-2]) else adx
-
-    # 3. Bandas de Bollinger (20, 2)
-    sma20 = close.rolling(20).mean()
-    std20 = close.rolling(20).std()
-    bb_upper = float((sma20 + 2 * std20).iloc[-1])
-    bb_lower = float((sma20 - 2 * std20).iloc[-1])
-
-    # 4. Canal Donchian (20)
-    donchian_high = float(high.iloc[-21:-1].max())
-    donchian_low = float(low.iloc[-21:-1].min())
-
-    # 5. Pila de EMAs (9, 21, 50)
-    ema9 = float(close.ewm(span=9, adjust=False).mean().iloc[-1])
-    ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
-    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
-
-    # 6. Estocástico (14, 3)
-    low14 = low.rolling(14).min()
-    high14 = high.rolling(14).max()
-    stoch_k = float((100 * (close - low14) / (high14 - low14).replace(0, np.nan)).iloc[-1])
-
-    # 7. Fibonacci sobre último impulso de 25 velas
-    swing_high = float(high.iloc[-25:-1].max())
-    swing_low = float(low.iloc[-25:-1].min())
-    rango_fibo = swing_high - swing_low
-
-    c_act = float(close.iloc[-1])
-    o_act = float(open_p.iloc[-1])
-    h_act = float(high.iloc[-1])
-    l_act = float(low.iloc[-1])
-    c_prev = float(close.iloc[-2])
-    o_prev = float(open_p.iloc[-2])
-
-    cuerpo = abs(c_act - o_act)
-    mecha_sup = h_act - max(c_act, o_act)
-    mecha_inf = min(c_act, o_act) - l_act
-
+    c, h, l, o = (df[x].astype(float) for x in ("close", "high", "low", "open"))
+    suave = lambda s: s.ewm(alpha=1 / 14, adjust=False).mean()
+    d = c.diff()
+    rsi = 100 - 100 / (1 + suave(d.clip(lower=0)) / suave(-d.clip(upper=0)).replace(0, np.nan))
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = suave(tr)
+    up, dn = h.diff(), -l.diff()
+    pdi = 100 * suave(pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)) / atr
+    mdi = 100 * suave(pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)) / atr
+    adx = suave(100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan))
+    sma, std = c.rolling(20).mean(), c.rolling(20).std()
+    sup, inf = sma + 2 * std, sma - 2 * std
+    ancho = (sup - inf) / sma
+    bajo14, alto14 = l.rolling(14).min(), h.rolling(14).max()
+    k = 100 * (c - bajo14) / (alto14 - bajo14).replace(0, np.nan)
+    ema = lambda n: float(c.ewm(span=n, adjust=False).mean().iloc[-1])
+    num = lambda v, defecto: float(v) if not pd.isna(v) else defecto
+    cf, of, hf, lf = float(c.iloc[-1]), float(o.iloc[-1]), float(h.iloc[-1]), float(l.iloc[-1])
+    swing_hi, swing_lo = float(h.iloc[-25:-1].max()), float(l.iloc[-25:-1].min())
     return {
-        "close": c_act, "open": o_act, "high": h_act, "low": l_act,
-        "c_prev": c_prev, "o_prev": o_prev,
-        "cuerpo": cuerpo, "mecha_sup": mecha_sup, "mecha_inf": mecha_inf,
-        "rsi": rsi, "adx": adx, "adx_creciente": adx > adx_prev,
-        "plus_di": float(plus_di.iloc[-1]), "minus_di": float(minus_di.iloc[-1]),
-        "bb_upper": bb_upper, "bb_lower": bb_lower,
-        "donchian_high": donchian_high, "donchian_low": donchian_low,
-        "ema9": ema9, "ema21": ema21, "ema50": ema50,
-        "stoch_k": stoch_k if not np.isnan(stoch_k) else 50.0,
-        "swing_high": swing_high, "swing_low": swing_low, "rango_fibo": rango_fibo,
+        "c": cf, "o": of, "h": hf, "l": lf, "c_prev": float(c.iloc[-2]), "o_prev": float(o.iloc[-2]),
+        "cuerpo": abs(cf - of), "mecha_sup": hf - max(cf, of), "mecha_inf": min(cf, of) - lf,
+        "rsi": num(rsi.iloc[-1], 50.0), "adx": num(adx.iloc[-1], 20.0),
+        "adx_sube": bool(adx.iloc[-1] > adx.iloc[-2]),
+        "pdi": float(pdi.iloc[-1]), "mdi": float(mdi.iloc[-1]),
+        "bb_sup": float(sup.iloc[-1]), "bb_inf": float(inf.iloc[-1]),
+        "compresion": bool(ancho.iloc[-1] < ancho.iloc[-5]),
+        "don_hi": float(h.iloc[-21:-1].max()), "don_lo": float(l.iloc[-21:-1].min()),
+        "e9": ema(9), "e21": ema(21), "e50": ema(50), "k": num(k.iloc[-1], 50.0),
+        "swing_hi": swing_hi, "swing_lo": swing_lo,
     }
 
-# ==============================================================================
-# 4. EVALUACIÓN DE LOS 4 MOTORES DE ALTA PRECISIÓN (RV-M5, N1, N2, TD12)
-# ==============================================================================
-def evaluar_motores_v16_1(activo: str, ind_m1: dict, ind_m5: dict | None) -> list[dict]:
-    candidatos = []
-    par_limpio = activo.replace("_otc", "").upper()
-    c = ind_m1["close"]
-    o = ind_m1["open"]
-    rsi = ind_m1["rsi"]
-    adx = ind_m1["adx"]
 
-    # --- MOTOR 1: RV-M5 (Calibrado para disparar en extremos M5 con rechazo) ---
-    if ind_m5 is not None:
-        c5, o5 = ind_m5["close"], ind_m5["open"]
-        rsi5 = ind_m5["rsi"]
-        if (c5 >= ind_m5["bb_upper"] or ind_m5["high"] >= ind_m5["bb_upper"]) and rsi5 >= 64 and ind_m5["mecha_sup"] >= ind_m5["cuerpo"] * 0.35:
-            candidatos.append({"activo": activo, "set": "RV-M5", "dir": "VEN", "rsi": rsi5, "adx": ind_m5["adx"], "pts": 6, "req": 5})
-        elif (c5 <= ind_m5["bb_lower"] or ind_m5["low"] <= ind_m5["bb_lower"]) and rsi5 <= 36 and ind_m5["mecha_inf"] >= ind_m5["cuerpo"] * 0.35:
-            candidatos.append({"activo": activo, "set": "RV-M5", "dir": "COM", "rsi": rsi5, "adx": ind_m5["adx"], "pts": 6, "req": 5})
+# -------------------------------- MOTORES ----------------------------------
+def motores(activo, m, m5):
+    out = []
+    c, o, rsi, adx = m["c"], m["o"], m["rsi"], m["adx"]
 
-    # --- MOTOR 2: N1 (Solo pares líquidos mayores) ---
-    if par_limpio in PARES_LIQUIDOS_N1:
-        pts_n1_com = 0
-        if c <= ind_m1["bb_lower"] or ind_m1["low"] <= ind_m1["bb_lower"]:
-            pts_n1_com += 2
-        if ind_m1["mecha_inf"] >= ind_m1["cuerpo"] * 1.1 or (c > o and ind_m1["c_prev"] < ind_m1["o_prev"] and c >= ind_m1["o_prev"]):
-            pts_n1_com += 2
-        if rsi <= 36:
-            pts_n1_com += 1
-        if ind_m1["stoch_k"] <= 22:
-            pts_n1_com += 1
-        if pts_n1_com >= 4:
-            candidatos.append({"activo": activo, "set": "N1", "dir": "COM", "rsi": rsi, "adx": adx, "pts": pts_n1_com, "req": 4})
+    def add(s, d, r=rsi, a=adx):
+        out.append({"activo": activo, "set": s, "dir": d, "rsi": r, "adx": a})
 
-        pts_n1_ven = 0
-        if c >= ind_m1["bb_upper"] or ind_m1["high"] >= ind_m1["bb_upper"]:
-            pts_n1_ven += 2
-        if ind_m1["mecha_sup"] >= ind_m1["cuerpo"] * 1.1 or (c < o and ind_m1["c_prev"] > ind_m1["o_prev"] and c <= ind_m1["o_prev"]):
-            pts_n1_ven += 2
-        if rsi >= 64:
-            pts_n1_ven += 1
-        if ind_m1["stoch_k"] >= 78:
-            pts_n1_ven += 1
-        if pts_n1_ven >= 4:
-            candidatos.append({"activo": activo, "set": "N1", "dir": "VEN", "rsi": rsi, "adx": adx, "pts": pts_n1_ven, "req": 4})
+    if m5:  # RV-M5
+        mecha = m5["cuerpo"] * 0.35
+        if m5["h"] >= m5["bb_sup"] and m5["rsi"] >= 64 and m5["mecha_sup"] >= mecha:
+            add("RV-M5", "VEN", m5["rsi"], m5["adx"])
+        elif m5["l"] <= m5["bb_inf"] and m5["rsi"] <= 36 and m5["mecha_inf"] >= mecha:
+            add("RV-M5", "COM", m5["rsi"], m5["adx"])
 
-    # --- MOTOR 3: N2 (Retroceso Fibonacci 35%-65% calibrado) ---
-    if ind_m1["rango_fibo"] > 0:
-        if ind_m1["ema9"] > ind_m1["ema21"] and c > ind_m1["ema50"]:
-            nivel_35 = ind_m1["swing_high"] - 0.35 * ind_m1["rango_fibo"]
-            nivel_65 = ind_m1["swing_high"] - 0.65 * ind_m1["rango_fibo"]
-            if nivel_65 <= c <= nivel_35 and c > o:
-                pts_n2 = 5 + (1 if adx >= 28 else 0) + (1 if 40 <= rsi <= 58 else 0)
-                candidatos.append({"activo": activo, "set": "N2", "dir": "COM", "rsi": rsi, "adx": adx, "pts": pts_n2, "req": 5})
+    if activo in PARES_N1:  # N1
+        envol_alc = c > o and m["c_prev"] < m["o_prev"] and c >= m["o_prev"]
+        envol_baj = c < o and m["c_prev"] > m["o_prev"] and c <= m["o_prev"]
+        com = (2 * (m["l"] <= m["bb_inf"]) + 2 * (m["mecha_inf"] >= m["cuerpo"] * 1.1 or envol_alc)
+               + (rsi <= 36) + (m["k"] <= 22))
+        ven = (2 * (m["h"] >= m["bb_sup"]) + 2 * (m["mecha_sup"] >= m["cuerpo"] * 1.1 or envol_baj)
+               + (rsi >= 64) + (m["k"] >= 78))
+        if com >= 4:
+            add("N1", "COM")
+        if ven >= 4:
+            add("N1", "VEN")
 
-        elif ind_m1["ema9"] < ind_m1["ema21"] and c < ind_m1["ema50"]:
-            nivel_35 = ind_m1["swing_low"] + 0.35 * ind_m1["rango_fibo"]
-            nivel_65 = ind_m1["swing_low"] + 0.65 * ind_m1["rango_fibo"]
-            if nivel_35 <= c <= nivel_65 and c < o:
-                pts_n2 = 5 + (1 if adx >= 28 else 0) + (1 if 42 <= rsi <= 60 else 0)
-                candidatos.append({"activo": activo, "set": "N2", "dir": "VEN", "rsi": rsi, "adx": adx, "pts": pts_n2, "req": 5})
+    rango = m["swing_hi"] - m["swing_lo"]
+    if rango > 0:  # N2
+        if m["e9"] > m["e21"] and c > m["e50"]:
+            if c > o and m["swing_hi"] - 0.65 * rango <= c <= m["swing_hi"] - 0.35 * rango:
+                add("N2", "COM")
+        elif m["e9"] < m["e21"] and c < m["e50"]:
+            if c < o and m["swing_lo"] + 0.35 * rango <= c <= m["swing_lo"] + 0.65 * rango:
+                add("N2", "VEN")
 
-    # --- MOTOR 4: TD12 (Tendencia bajista limpia — solo VENTAS) ---
-    if adx >= 24 and ind_m1["minus_di"] > ind_m1["plus_di"] and c < o and c < ind_m1["ema9"] < ind_m1["ema21"]:
-        pts_td12 = 5
-        if ind_m1["adx_creciente"]:
-            pts_td12 += 1
-        if c < ind_m1["donchian_low"]:
-            pts_td12 += 1
-        if 32 <= rsi <= 50:
-            pts_td12 += 1
-        candidatos.append({"activo": activo, "set": "TD12", "dir": "VEN", "rsi": rsi, "adx": adx, "pts": pts_td12, "req": 5})
+    if adx >= 24 and m["mdi"] > m["pdi"] and c < o and c < m["e9"] < m["e21"]:  # TD12
+        add("TD12", "VEN")
+    return out
 
-    return candidatos
 
-# ==============================================================================
-# 5. GESTOR CENTRAL V16.1 (VENTANA DORADA + VETOS + DEDUPLICADOR)
-# ==============================================================================
-class GestorCentralV16_1:
-    def __init__(self):
-        self.ultimo_trade_activo = {}
-        self.ultimo_trade_divisa = {}
-        self.cooldown_activo_seg = 600   # 10 min bloqueo por par exacto
-        self.cooldown_divisa_seg = 900   # 15 min bloqueo por divisa base
-
-    def es_ventana_dorada(self, dt_utc: datetime.datetime) -> bool:
-        """
-        Ventana de máxima efectividad comprobada en tus logs:
-        13:30 a 16:15 UTC (equivale a 21:30 - 00:15 AWST / 08:30 - 11:15 EST)
-        """
-        minutos = dt_utc.hour * 60 + dt_utc.minute
-        return (13 * 60 + 30) <= minutos <= (16 * 60 + 15)
-
-    def aplicar_vetos(self, sig: dict, dt_utc: datetime.datetime) -> bool:
-        if not self.es_ventana_dorada(dt_utc):
-            return False
-
-        s = sig["set"]
-        d = sig["dir"]
-        rsi = sig["rsi"]
-        adx = sig["adx"]
-
-        if s == "RV-M5":
-            return adx <= 42
-
-        if s == "N1":
-            if adx > 38:
-                return False
-            return (d == "COM" and rsi <= 38) or (d == "VEN" and rsi >= 62)
-
-        if s == "N2":
-            return adx >= 28
-
-        if s == "TD12":
-            return d == "VEN" and rsi >= 30
-
+def pasa_vetos(s, ahora_utc):
+    nombre, d, rsi, adx = s["set"], s["dir"], s["rsi"], s["adx"]
+    minutos = ahora_utc.hour * 60 + ahora_utc.minute
+    if not 810 <= minutos <= 975:  # ventana 13:30-16:15 UTC (21:30-00:15 Perth)
         return False
+    if nombre == "RV-M5":
+        return adx <= 42
+    if nombre == "N1":
+        return adx <= 38 and (rsi <= 38 if d == "COM" else rsi >= 62)
+    if nombre == "N2":
+        return adx >= 28
+    return d == "VEN" and rsi >= 30  # TD12
 
-    def filtrar_y_deduplicar(self, candidatos: list[dict], ahora_ts: float) -> list[dict]:
-        dt_utc = datetime.datetime.fromtimestamp(ahora_ts, tz=datetime.timezone.utc)
-        validos = [sig for sig in candidatos if self.aplicar_vetos(sig, dt_utc)]
-        validos.sort(key=lambda x: PRIORIDAD_SETS.get(x["set"], 99))
 
-        aprobadas = []
-        for sig in validos:
-            par_limpio = sig["activo"].replace("_otc", "").upper()
-            base = par_limpio[:3]
-            cotizada = par_limpio[3:6]
+# --------------------------------- DATOS -----------------------------------
+# Igual que en v15: precio en vivo (subscribe_symbol) y el historial como ayuda.
+MAX_VELAS = 300
+buckets = {(a, p): {} for a in PARES for p in (60, 300)}
+ultimo_precio = {}
 
-            if ahora_ts - self.ultimo_trade_activo.get(par_limpio, 0) < self.cooldown_activo_seg:
-                continue
-            if (ahora_ts - self.ultimo_trade_divisa.get(base, 0) < self.cooldown_divisa_seg or
-                ahora_ts - self.ultimo_trade_divisa.get(cotizada, 0) < self.cooldown_divisa_seg):
-                continue
 
-            self.ultimo_trade_activo[par_limpio] = ahora_ts
-            self.ultimo_trade_divisa[base] = ahora_ts
-            self.ultimo_trade_divisa[cotizada] = ahora_ts
+def _recortar(b):
+    for viejo in sorted(b)[:-MAX_VELAS]:
+        del b[viejo]
 
-            sig["duraciones"] = DURACIONES_ACTIVAS[sig["set"]]
-            aprobadas.append(sig)
 
-        return aprobadas
+def _tick(activo, ts, px):
+    ultimo_precio[activo] = (px, time.time())
+    for periodo in (60, 300):
+        b = buckets[(activo, periodo)]
+        t = int(ts) // periodo * periodo
+        if t not in b:
+            b[t] = {"time": t, "open": px, "high": px, "low": px, "close": px}
+            _recortar(b)
+        else:
+            v = b[t]
+            v["high"], v["low"], v["close"] = max(v["high"], px), min(v["low"], px), px
 
-# ==============================================================================
-# 6. MONITOR ESTADÍSTICO (CON EMPATES EXCLUIDOS DEL DENOMINADOR)
-# ==============================================================================
-class MonitorEstadistico:
-    def __init__(self):
-        self.abiertas = []
-        self.historial = defaultdict(list)
-        self.lotes_enviados = defaultdict(int)
 
-    def registrar_entrada(self, op: dict, dur: str, precio_entrada: float, ahora_ts: float):
-        seg = SEGUNDOS_DURACION[dur]
-        self.abiertas.append({
-            "inicio_ts": ahora_ts,
-            "fin_ts": ahora_ts + seg,
-            "activo": op["activo"],
-            "dir": op["dir"],
-            "set": op["set"],
-            "dur": dur,
-            "pts": f"{op['pts']}/7" if op["set"] != "TD12" else f"{op['pts']}/8",
-            "req": f"{op['req']}/7" if op["set"] != "TD12" else f"{op['req']}/8",
-            "precio_in": precio_entrada,
-            "rsi": op["rsi"],
-            "adx": op["adx"],
-        })
-
-    def liquidar_vencidas(self, precios_actuales: dict, ahora_ts: float):
-        pendientes = []
-        for tr in self.abiertas:
-            if ahora_ts < tr["fin_ts"]:
-                pendientes.append(tr)
-                continue
-
-            precio_out = precios_actuales.get(tr["activo"])
-            if precio_out is None:
-                pendientes.append(tr)
-                continue
-
-            pip_size = obtener_pip_size(tr["activo"])
-            diff_pips = (precio_out - tr["precio_in"]) / pip_size
-            if tr["dir"] == "VEN":
-                diff_pips = -diff_pips
-
-            if abs(diff_pips) < 0.01:
-                tr["res"] = "EMP"
-                tr["ctl"] = "EMP"
-            elif diff_pips > 0:
-                tr["res"] = "WIN"
-                tr["ctl"] = "LOS"
-            else:
-                tr["res"] = "LOS"
-                tr["ctl"] = "WIN"
-
-            tr["pips"] = diff_pips
-            clave = (tr["set"], tr["dur"])
-            self.historial[clave].append(tr)
-
-            validas = [r for r in self.historial[clave] if r["res"] != "EMP"]
-            if len(validas) > 0 and len(validas) % TAMANO_LOTE == 0 and tr["res"] != "EMP":
-                self.lotes_enviados[clave] += 1
-                self.imprimir_tabla_lote(clave)
-
-        self.abiertas = pendientes
-
-    def imprimir_tabla_lote(self, clave: tuple):
-        set_name, dur = clave
-        regs = self.historial[clave]
-        lote_actual = regs[-TAMANO_LOTE:]
-        num_lote = self.lotes_enviados[clave]
-
-        g_lote = sum(1 for r in lote_actual if r["res"] == "WIN")
-        p_lote = sum(1 for r in lote_actual if r["res"] == "LOS")
-        tot_lote = g_lote + p_lote
-        pct_lote = (g_lote / tot_lote * 100) if tot_lote > 0 else 0.0
-        z_lote = calcular_z_score(g_lote, tot_lote, EQUILIBRIO_PCT / 100.0)
-
-        g_acum = sum(1 for r in regs if r["res"] == "WIN")
-        p_acum = sum(1 for r in regs if r["res"] == "LOS")
-        tot_acum = g_acum + p_acum
-        pct_acum = (g_acum / tot_acum * 100) if tot_acum > 0 else 0.0
-        z_acum = calcular_z_score(g_acum, tot_acum, EQUILIBRIO_PCT / 100.0)
-
-        lineas = [
-            f"📊 TABLA {set_name} · {dur} ({VERSION_BOT})",
-            f"Lote #{num_lote}: {g_lote}G / {p_lote}P ({pct_lote:.1f}%) | Z vs eq: {z_lote:+.2f}",
-            f"Acumulado {set_name} {dur}: {g_acum}G / {p_acum}P ({pct_acum:.1f}%) | Eq {EQUILIBRIO_PCT}% | Z {z_acum:+.2f}",
-            "",
-            "INICIO         FIN            ACTIVO     DIR SET   DUR  PTS REQ RES  PIPS  CTL RSI  ADX",
-        ]
-
-        for r in lote_actual:
-            t_in = datetime.datetime.fromtimestamp(r["inicio_ts"]).strftime("%d/%m %H:%M:%S")
-            t_out = datetime.datetime.fromtimestamp(r["fin_ts"]).strftime("%d/%m %H:%M:%S")
-            lineas.append(
-                f"{t_in} {t_out} {r['activo']:<10} {r['dir']} {r['set']:<5} {r['dur']:<4} "
-                f"{r['pts']} {r['req']} {r['res']} {r['pips']:+5.1f} {r['ctl']} {r['rsi']:4.1f} {r['adx']:4.1f}"
-            )
-
-        enviar_telegram("\n".join(lineas))
-
-# ==============================================================================
-# 7. BUCLE PRINCIPAL DE CONEXIÓN Y ESCANEO (SOLO MODO DEMO)
-# ==============================================================================
-async def ejecutar_radar():
-    inicio_bot = time.time()
-    es_demo_valido = '"isDemo":1' in SSID and TIENE_PO_LIB
-    api = None
-
-    if TIENE_PO_LIB and SSID != "":
+async def escuchar(api, activo):
+    while True:
         try:
-            api = PocketOptionAsync(SSID)
-            await asyncio.sleep(3)
+            async for tick in await api.subscribe_symbol(activo):
+                px = float(tick.get("price") or tick.get("close") or tick.get("value"))
+                ts = float(tick.get("time") or tick.get("timestamp") or time.time())
+                _tick(activo, ts / 1000 if ts > 1e12 else ts, px)
         except Exception as e:
-            print(f"[Aviso Conexión PO] {e}")
-            api = None
+            print(f"Sin precio en vivo {activo}: {type(e).__name__}")
+        await asyncio.sleep(5)
 
-    modo_txt = "✅ Cuenta Demo Real Conectada" if (api and es_demo_valido) else "⛔ SSID no es demo o sin conexión: SOLO simulación por precio"
-    activos_activos = [f"{p}_otc" for p in PARES_BASE] if PERMITIR_OTC else PARES_BASE
 
-    gestor = GestorCentralV16_1()
-    monitor = MonitorEstadistico()
+async def cargar_historial(api):
+    """Si el historial no responde, vuelve a intentarlo cada 10 minutos."""
+    while not await _historial(api):
+        await asyncio.sleep(600)
 
-    resumen_inicio = (
-        f"🤖 Radar {VERSION_BOT} activo | {modo_txt}\n"
-        f"• Motores activos: 4 (RV-M5, N1-Líquidos, N2-Fibo, TD12-VEN)\n"
-        f"• Ventana Dorada: 13:30 a 16:15 UTC (21:30 a 00:15 AWST)\n"
-        f"• Deduplicador Central: Activo (10m par / 15m divisa)\n"
-        f"• Payout mín: {PAYOUT_MINIMO:.0f}% | Equilibrio: {EQUILIBRIO_PCT}%"
-    )
-    enviar_telegram(resumen_inicio)
 
-    ultimo_minuto_evaluado = -1
+async def _historial(api):
+    fallos = 0
+    for activo in PARES:
+        for periodo, segundos in ((60, 18000), (300, 60000)):
+            try:
+                datos = await asyncio.wait_for(api.get_candles(activo, periodo, segundos), 20)
+                for v in datos:
+                    fila = {k: float(v[k]) for k in ("open", "high", "low", "close")}
+                    fila["time"] = int(float(v["time"]))
+                    buckets[(activo, periodo)].setdefault(fila["time"], fila)
+                _recortar(buckets[(activo, periodo)])
+                fallos = 0
+            except Exception:
+                fallos += 1
+            if fallos >= 4:
+                print("El historial no responde: las velas se arman en vivo.")
+                return False
+    return True
 
-    while (time.time() - inicio_bot) < (HORAS_EJECUCION_MAX * 3600):
+
+def velas(activo, periodo):
+    """Velas cerradas, o None si no hay datos recientes."""
+    b = buckets[(activo, periodo)]
+    cerradas = [b[t] for t in sorted(b) if t < int(time.time()) // periodo * periodo]
+    if not cerradas or time.time() - cerradas[-1]["time"] > periodo * 2 + 30:
+        return None
+    return pd.DataFrame(cerradas)
+
+
+async def precio(api, activo):
+    px, visto = ultimo_precio.get(activo, (None, 0))
+    return px if time.time() - visto <= 15 else None
+
+
+async def pago(api, activo):
+    try:
+        fn = getattr(api, "payout", None) or getattr(api, "get_payout")
+        v = await asyncio.wait_for(fn(activo), 10)
+        return float(v)
+    except Exception:
+        return 0.0
+
+
+# ------------------------------- RESULTADOS --------------------------------
+def leer():
+    try:
+        with open(ARCHIVO, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
+
+
+def guardar(fila):
+    nuevo = not os.path.exists(ARCHIVO)
+    with open(ARCHIVO, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CAMPOS)
+        if nuevo:
+            w.writeheader()
+        w.writerow(fila)
+
+
+def tabla(historial, s, dur):
+    filas = [r for r in historial if r["set"] == s and r["dur"] == str(dur) and r["res"] != "EMP"]
+    if not filas or len(filas) % LOTE:
+        return None
+    g_lote = sum(r["res"] == "WIN" for r in filas[-LOTE:])
+    g, n, p = sum(r["res"] == "WIN" for r in filas), len(filas), EQUILIBRIO / 100
+    z = (g / n - p) / math.sqrt(p * (1 - p) / n)
+    return (f"TABLA {s} {dur // 60}m ({VERSION})\nLote: {g_lote}G / {LOTE - g_lote}P\n"
+            f"Acumulado: {g}/{n} ({100 * g / n:.1f}%) | Equilibrio {EQUILIBRIO:.1f}% | Z {z:+.2f}")
+
+
+async def resumen(historial, desde, titulo):
+    """Envia todas las tablas acumuladas y las operaciones de este turno."""
+    lineas = [f"{titulo} ({VERSION})", "", "ACUMULADO POR ESTRATEGIA"]
+    for st, durs in DURACIONES.items():
+        for dur in durs:
+            f = [r for r in historial if r["set"] == st and r["dur"] == str(dur) and r["res"] != "EMP"]
+            g = sum(r["res"] == "WIN" for r in f)
+            pct = f"{100 * g / len(f):.1f}%" if f else "-"
+            lineas.append(f"{st} {dur // 60}m: {g}G / {len(f) - g}P ({pct})")
+    turno = [r for r in historial if r["inicio"] >= desde]
+    lineas += ["", f"OPERACIONES DE ESTE TURNO: {len(turno)}"]
+    lineas += [f"{r['inicio'][11:]} {r['activo']} {r['dir']} {r['set']} {int(r['dur']) // 60}m {r['res']}"
+               for r in turno]
+    bloque = ""
+    for linea in lineas:  # Telegram limita el largo: se parte en varios mensajes
+        if len(bloque) + len(linea) > 3800:
+            await avisar(bloque)
+            bloque = ""
+        bloque += linea + "\n"
+    await avisar(bloque)
+
+
+def subir():
+    """Guarda el CSV en el repositorio para el siguiente turno."""
+    if not os.path.exists(ARCHIVO):
+        return
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, timeout=90)
+    git("config", "user.name", "radar-bot")
+    git("config", "user.email", "radar-bot@users.noreply.github.com")
+    git("add", ARCHIVO)
+    if git("commit", "-m", "resultados v16").returncode == 0:
+        git("pull", "--rebase", "--autostash")
+    r = git("push")
+    if r.returncode != 0:
+        print("git push fallo:", r.stderr[-200:])
+
+
+# ---------------------------------- BUCLE ----------------------------------
+async def main():
+    global MONTO, ARCHIVO
+    if PocketOptionAsync is None:
+        print("Falta BinaryOptionsToolsV2 (usa C:\\pocket\\venv\\Scripts\\python.exe).")
+        return
+    en_github = os.environ.get("GITHUB_ACTIONS") == "true"
+    ssid = os.environ.get("PO_SSID", "").strip()
+    if not ssid and not en_github:
+        ssid = input("Pega el SSID: ").strip()
+    limpio = ssid.replace(" ", "")
+    if '"isDemo":1' not in limpio and '"isDemo":0' not in limpio:
+        await avisar("El secreto PO_SSID no contiene un SSID valido.")
+        raise SystemExit(1)
+    cuenta = "DEMO" if '"isDemo":1' in limpio else "REAL"
+    if cuenta == "DEMO":
+        ARCHIVO = ARCHIVO.replace("_real", "_demo")
+    ARCHIVO = ARCHIVO.replace("v16_", "v161_")
+    if en_github:
+        MONTO = float(os.environ.get("MONTO") or MONTO)
+    else:
+        MONTO = float(input("Importe por operacion: ").strip().replace(",", "."))
+        if input(f"Escribe {cuenta} para empezar: ").strip() != cuenta:
+            return
+    api = PocketOptionAsync(ssid)
+    await asyncio.sleep(5)
+    try:
+        saldo = await asyncio.wait_for(api.balance(), 30)
+    except Exception as e:
+        await avisar(f"No pude conectar con Pocket Option: {type(e).__name__}")
+        raise SystemExit(1)
+    await avisar(f"Radar {VERSION} activo en CUENTA {cuenta} | saldo {saldo} | {MONTO} por operacion | sin limite de perdidas")
+
+    historial, abiertas = leer(), []
+    ult_activo, ult_divisa = {}, {}
+    ult_minuto = None
+    inicio = time.time()
+
+    async def liquidar(op):
+        await asyncio.sleep(max(0, op["fin"] - time.time()))
+        salida = await precio(api, op["activo"])
+        if salida is None:
+            print(f"Sin precio de cierre para {op['activo']}; no se cuenta.")
+        else:
+            mov = (salida - op["entrada"]) * (1 if op["dir"] == "COM" else -1)
+            res = "EMP" if mov == 0 else ("WIN" if mov > 0 else "LOS")
+            fila = {k: op.get(k) for k in CAMPOS}
+            fila.update(res=res, salida=salida, dur=str(op["dur"]))
+            guardar(fila)
+            historial.append({k: str(v) for k, v in fila.items()})
+            texto = tabla(historial, op["set"], op["dur"]) if res != "EMP" else None
+            if texto:
+                await avisar(texto)
+        abiertas.remove(op)
+
+    fondo = [asyncio.create_task(escuchar(api, a)) for a in PARES]
+    fondo.append(asyncio.create_task(cargar_historial(api)))
+    tareas = set()
+    ult_subida = time.time()
+    desde = dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+    resumen_enviado = False
+    while not en_github or time.time() - inicio < 5.5 * 3600:
         ahora = time.time()
-        dt_utc = datetime.datetime.fromtimestamp(ahora, tz=datetime.timezone.utc)
+        minuto = int(ahora) // 60
+        if minuto == ult_minuto or int(ahora) % 60 < 2:
+            await asyncio.sleep(0.5)
+            continue
+        ult_minuto = minuto
+        if en_github and not resumen_enviado and time.time() - inicio >= 5.5 * 3600 - 600:
+            resumen_enviado = True
+            await resumen(historial, desde, "FALTAN 10 MINUTOS PARA CERRAR EL TURNO")
+        if en_github and time.time() - ult_subida > 600:
+            ult_subida = time.time()
+            await asyncio.to_thread(subir)
+        utc = dt.datetime.fromtimestamp(ahora, dt.timezone.utc)
 
-        if dt_utc.second >= 2 and dt_utc.minute != ultimo_minuto_evaluado:
-            ultimo_minuto_evaluado = dt_utc.minute
-            senales_ciclo = []
-            precios_cierre = {}
+        senales, listos = [], 0
+        for activo in PARES:
+            m = indicadores(velas(activo, 60))
+            if not m:
+                continue
+            listos += 1
+            m5 = indicadores(velas(activo, 300), 22) if utc.minute % 5 == 0 else None
+            senales += [s for s in motores(activo, m, m5) if pasa_vetos(s, utc)]
+        if utc.minute % 5 == 0:
+            n = max(len(buckets[(a, 60)]) for a in PARES)
+            print(f"{dt.datetime.now(TZ):%H:%M} | pares analizando: {listos}/{len(PARES)} | velas M1: {n}")
 
-            for activo in activos_activos:
-                if api is None:
+        for s in sorted(senales, key=lambda x: PRIORIDAD[x["set"]]):
+            a = s["activo"]
+            monedas = (a[:3], a[3:])
+            if time.time() - ult_activo.get(a, 0) < 600:
+                continue
+            if any(time.time() - ult_divisa.get(x, 0) < 900 for x in monedas):
+                continue
+            pct = await pago(api, a)
+            if pct < PAYOUT_MIN:
+                continue
+            for dur in DURACIONES[s["set"]]:
+                entrada = await precio(api, a)
+                if entrada is None:
                     break
                 try:
-                    if hasattr(api, "get_candles_live"):
-                        velas_m1 = await api.get_candles_live(activo, 60, 60)
-                    else:
-                        velas_m1 = await api.get_candles(activo, 60, 60)
-                    if not velas_m1:
-                        continue
-                    df_m1 = pd.DataFrame(velas_m1)
-                    precios_cierre[activo] = float(df_m1["close"].iloc[-1])
-
-                    ind_m1 = calcular_indicadores(df_m1)
-                    if ind_m1 is None:
-                        continue
-
-                    ind_m5 = None
-                    if dt_utc.minute % 5 == 0:
-                        if hasattr(api, "get_candles_live"):
-                            velas_m5 = await api.get_candles_live(activo, 300, 40)
-                        else:
-                            velas_m5 = await api.get_candles(activo, 300, 40)
-                        if velas_m5:
-                            ind_m5 = calcular_indicadores(pd.DataFrame(velas_m5))
-
-                    candidatos_par = evaluar_motores_v16_1(activo, ind_m1, ind_m5)
-                    senales_ciclo.extend(candidatos_par)
-                except Exception:
+                    enviar_orden = api.buy if s["dir"] == "COM" else api.sell
+                    await asyncio.wait_for(enviar_orden(a, MONTO, dur), 10)
+                except Exception as e:
+                    print(f"Error de orden {a}: {type(e).__name__}: {str(e)[:80]}")
                     continue
+                op = dict(s, dur=dur, entrada=entrada, payout=pct, orden="si", fin=time.time() + dur,
+                          inicio=dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"))
+                abiertas.append(op)
+                t = asyncio.create_task(liquidar(op))
+                tareas.add(t)
+                t.add_done_callback(tareas.discard)
+                ult_activo[a] = time.time()
+                for x in monedas:
+                    ult_divisa[x] = time.time()
+                await avisar(f"{a} {s['dir']} {s['set']} {dur // 60}m | pago {pct:.0f}%")
 
-            monitor.liquidar_vencidas(precios_cierre, ahora)
-            aprobadas = gestor.filtrar_y_deduplicar(senales_ciclo, ahora)
+    if tareas:
+        await asyncio.gather(*tareas)
+    await resumen(historial, desde, "CIERRE DEL TURNO")
+    if en_github:
+        await asyncio.to_thread(subir)
 
-            for op in aprobadas:
-                precio_in = precios_cierre.get(op["activo"])
-                if precio_in is None:
-                    continue
-
-                for dur in op["duraciones"]:
-                    monitor.registrar_entrada(op, dur, precio_in, ahora)
-                    if api is not None and es_demo_valido:
-                        try:
-                            accion = "call" if op["dir"] == "COM" else "put"
-                            await api.buy(op["activo"], 1.0, accion, SEGUNDOS_DURACION[dur])
-                        except Exception as e:
-                            print(f"[Error Orden Demo] {e}")
-
-        await asyncio.sleep(0.5)
 
 if __name__ == "__main__":
-    asyncio.run(ejecutar_radar())
+    asyncio.run(main())
