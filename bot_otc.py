@@ -56,6 +56,7 @@ PRIORIDAD = {"RV-M5": 1, "N1": 2, "N2": 3, "TD12": 4}
 DURACIONES = {"RV-M5":, "N1":, "N2":, "TD12":}
 
 
+
 def _post(texto):
     url = "https://" + "api.telegram.org" + "/bot" + TG_TOKEN + "/sendMessage"
     datos = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
