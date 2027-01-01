@@ -53,7 +53,8 @@ PARES = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "
          "CADJPY", "CHFJPY", "EURGBP", "GBPAUD", "GBPCAD", "AUDCAD"]
 PARES_N1 = {"EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF", "EURJPY", "EURGBP", "AUDJPY", "AUDUSD", "CADJPY"}
 PRIORIDAD = {"RV-M5": 1, "N1": 2, "N2": 3, "TD12": 4}
-DURACIONES = {"RV-M5":, "N1":, "N2":, "TD12":}
+DURACIONES = {"RV-M5": list((300,)), "N1": list((300,)), "N2": list((600,)), "TD12": list((120,))}
+
 
 
 
