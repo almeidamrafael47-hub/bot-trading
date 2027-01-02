@@ -25,31 +25,34 @@ TG_CHAT = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 TZ = ZoneInfo("Australia/Perth")
 MONTO = 1.0
 ARCHIVO = "patrones_demo.csv"
-HISTORIA = "https://raw.githubusercontent.com/almeidamrafael47-hub/recolector.py/main/datos_velas/{}.csv"
+HISTORIA = "https://githubusercontent.com{}.csv"
 CAMPOS = ["inicio", "regla", "par", "minutos", "apuesta", "entrada", "salida", "res", "orden"]
 
 # (nombre, par, temporalidades en minutos, apuesta, patron)
+# Estrategias depuradas: cada patron amarrado a su unico minuto ganador (>= 69% prueba)
 REGLAS = [
-    ("USDMXN tamano Rm Vp baja", "USDMXN_otc", [2], "baja", "tamano Rm Vp baja"),
-    ("CHFNOK color+tendencia RRR baja", "CHFNOK_otc", [10, 11, 13, 14, 15, 19], "sube", "color+tendencia RRR baja"),
-    ("LBPUSD color VVR", "LBPUSD_otc", [14, 16, 18, 19, 20, 21, 22, 23], "sube", "color VVR"),
-    ("BHDCNY color+tendencia VVV sube", "BHDCNY_otc", [5, 7, 8, 11, 12, 13], "baja", "color+tendencia VVV sube"),
-    ("CHFJPY color RRV", "CHFJPY_otc", [18, 20, 21, 22, 23, 24], "sube", "color RRV"),
-    ("EURNZD color RV", "EURNZD_otc", [13, 17, 19, 21, 24], "baja", "color RV"),
-    ("EURUSD color+tendencia RRV baja", "EURUSD_otc", [12, 16, 17, 18, 19], "baja", "color+tendencia RRV baja"),
-    ("USDCAD color VVV", "USDCAD_otc", [10, 14, 19, 20], "baja", "color VVV"),
-    ("ZARUSD color+tendencia VRV baja", "ZARUSD_otc", [9, 10, 11], "baja", "color+tendencia VRV baja"),
-    ("CADCHF mecha RRR mechas", "CADCHF_otc", [9, 12], "baja", "mecha RRR mechas"),
-    ("AUDCAD color VRRV", "AUDCAD_otc", [10, 11, 12], "baja", "color VRRV"),
-    ("AUDCHF color VRRV", "AUDCHF_otc", [10, 11, 12], "sube", "color VRRV"),
-    ("AUDUSD color RVRR", "AUDUSD_otc", [7, 12, 13, 17], "baja", "color RVRR"),
-    ("GBPAUD color VVRR", "GBPAUD_otc", [4, 6, 7, 16], "baja", "color VVRR"),
-    ("UAHUSD color RRRV", "UAHUSD_otc", [3, 12, 15], "sube", "color RRRV"),
-    ("USDARS color RVRV", "USDARS_otc", [17, 20], "baja", "color RVRV"),
-    ("USDCHF canal bajista RR", "USDCHF_otc", [5, 6, 7, 11], "baja", "canal bajista RR"),
-    ("USDCLP color+tendencia RRV baja", "USDCLP_otc", [9, 11, 17, 19], "sube", "color+tendencia RRV baja"),
-    ("USDCNH color RVRR", "USDCNH_otc", [8, 9, 10, 11], "sube", "color RVRR"),
-    ("USDDZD mecha VVR normal", "USDDZD_otc", [4, 6, 11], "sube", "mecha VVR normal"),
+    ("USDMXN tamano Rm Vp baja [2m]", "USDMXN_otc", [2], "baja", "tamano Rm Vp baja"),
+    ("CHFJPY tamano Rp VG sube [2m]", "CHFJPY_otc", [2], "sube", "tamano Rp VG sube"),
+    ("CHFNOK canal bajista RV [4m]", "CHFNOK_otc", [4], "sube", "canal bajista RV"),
+    ("UAHUSD canal bajista RV [4m]", "UAHUSD_otc", [4], "sube", "canal bajista RV"),
+    ("CHFJPY color RRRVV [4m]", "CHFJPY_otc", [4], "sube", "color RRRVV"),
+    ("CADCHF color VVRVR [4m]", "CADCHF_otc", [4], "sube", "color VVRVR"),
+    ("CHFNOK color VRVVV [4m]", "CHFNOK_otc", [4], "baja", "color VRVVV"),
+    ("AEDCNY mecha RVR llena [5m]", "AEDCNY_otc", [5], "sube", "mecha RVR llena"),
+    ("ZARUSD mecha VVV llena [5m]", "ZARUSD_otc", [5], "baja", "mecha VVV llena"),
+    ("CHFJPY color RVVRR [5m]", "CHFJPY_otc", [5], "sube", "color RVVRR"),
+    ("EURNZD color RVRVV [5m]", "EURNZD_otc", [5], "baja", "color RVRVV"),
+    ("USDDZD color RRVVV [6m]", "USDDZD_otc", [6], "sube", "color RRVVV"),
+    ("AEDCNY color+tendencia VVV baja [7m]", "AEDCNY_otc", [7], "baja", "color+tendencia VVV baja"),
+    ("EURNZD color+tendencia VVR baja [7m]", "EURNZD_otc", [7], "baja", "color+tendencia VVR baja"),
+    ("UAHUSD color RRRR [7m]", "UAHUSD_otc", [7], "sube", "color RRRR"),
+    ("USDMXN mecha RVR normal [8m]", "USDMXN_otc", [8], "baja", "mecha RVR normal"),
+    ("LBPUSD color VRRR [8m]", "LBPUSD_otc", [8], "sube", "color VRRR"),
+    ("USDCNH color RVRR [9m]", "USDCNH_otc", [9], "sube", "color RVRR"),
+    ("GBPAUD color RVVR [9m]", "GBPAUD_otc", [9], "baja", "color RVVR"),
+    ("ZARUSD color+tendencia VRR baja [9m]", "ZARUSD_otc", [9], "sube", "color+tendencia VRR baja"),
+    ("AUDCHF color VVVR [10m]", "AUDCHF_otc", [10], "baja", "color VVVR"),
+    ("AUDCHF mecha VVR normal [10m]", "AUDCHF_otc", [10], "baja", "mecha VVR normal"),
 ]
 velas = {r[1]: {} for r in REGLAS}
 
@@ -70,7 +73,7 @@ def enviar_cola():
     if TG_TOKEN and TG_CHAT:
         try:
             datos = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
-            urllib.request.urlopen(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", datos, timeout=15)
+            urllib.request.urlopen(f"https://telegram.org{TG_TOKEN}/sendMessage", datos, timeout=15)
         except Exception as e:
             print("Error Telegram:", type(e).__name__)
 
@@ -99,6 +102,7 @@ def historia(par):
 
 vivas = {}      # minuto que se esta formando: par -> [t, open, high, low, close]
 ultimo_tick = {}
+ultimo_precio = {}
 
 
 async def escuchar(api, par):
@@ -109,6 +113,7 @@ async def escuchar(api, par):
             async for tick in await api.subscribe_symbol(par):
                 px = float(tick.get("price") or tick.get("close") or tick.get("value"))
                 ahora = time.time()
+                ultimo_precio[par] = px
                 ts = float(tick.get("time") or tick.get("timestamp") or ahora)
                 ts = ts / 1000 if ts > 1e12 else ts
                 ts -= round((ts - ahora) / 3600) * 3600   # por si el servidor usa otra zona horaria
@@ -205,7 +210,7 @@ def subir():
         return
     git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, timeout=90)
     git("config", "user.name", "patrones-bot")
-    git("config", "user.email", "patrones-bot@users.noreply.github.com")
+    git("config", "user.email", "patrones-bot@https://github.com")
     git("add", ARCHIVO)
     if git("commit", "-m", "patrones demo").returncode == 0:
         git("pull", "--rebase", "--autostash")
@@ -215,23 +220,31 @@ def subir():
 
 
 async def operar(api, nombre, par, tf, apuesta, k):
-    precio_senal = agrupar(par, tf).c.iloc[-1]
+    precio_senal = ultimo_precio.get(par, agrupar(par, tf).c.iloc[-1])
     inicio = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
     orden = "si"
+    t_entrada = time.time()
     try:
         enviar = api.buy if apuesta == "sube" else api.sell
-        await asyncio.wait_for(enviar(par, MONTO, tf * 60), 15)
+        resp = await asyncio.wait_for(enviar(par, MONTO, tf * 60), 15)
+        t_entrada = time.time()
+        if isinstance(resp, dict) and resp.get("openPrice"):
+            precio_senal = float(resp["openPrice"])
+        else:
+            precio_senal = ultimo_precio.get(par, precio_senal)
     except Exception as e:
         orden = "no"
         print("Error de orden", par, type(e).__name__, str(e)[:80])
     avisar(f"{par} {apuesta.upper()} {tf}m | {nombre} | orden: {orden}")
-    # Resultado medido igual que en el analisis: cierre de la vela siguiente contra la del patron
-    await asyncio.sleep(max(0, (k + 2) * tf * 60 + 8 - time.time()))
-    g = agrupar(par, tf)
-    if k + 1 not in g.index:
-        print("Sin vela de resultado", par, tf)
-        return
-    salida = g.c.loc[k + 1]
+    # Espera la duracion exacta desde la entrada real para evitar falsos WIN por desfase
+    await asyncio.sleep(max(1.0, (t_entrada + tf * 60) - time.time()))
+    salida = ultimo_precio.get(par)
+    if salida is None:
+        g = agrupar(par, tf)
+        if k + 1 not in g.index:
+            print("Sin vela de resultado", par, tf)
+            return
+        salida = g.c.loc[k + 1]
     mov = (salida - precio_senal) * (1 if apuesta == "sube" else -1)
     res = "EMP" if mov == 0 else ("WIN" if mov > 0 else "LOS")
     anotar(dict(inicio=inicio, regla=nombre, par=par, minutos=tf, apuesta=apuesta,
@@ -257,8 +270,8 @@ async def main():
     inicio, ultimo, tareas = time.time(), None, set()
     while time.time() - inicio < 5.5 * 3600:
         minuto = int(time.time()) // 60
-        if minuto == ultimo or time.time() % 60 < 3:
-            await asyncio.sleep(0.5)
+        if minuto == ultimo or time.time() % 60 < 1.5:
+            await asyncio.sleep(0.3)
             continue
         ultimo = minuto
         if minuto % 10 == 0:
