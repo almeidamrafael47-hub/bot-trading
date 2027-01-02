@@ -25,12 +25,11 @@ TG_CHAT = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
 TZ = ZoneInfo("Australia/Perth")
 MONTO = 1.0
 ARCHIVO = "patrones_demo.csv"
-HISTORIA = "https://githubusercontent.com{}.csv"
+HISTORIA = "https://" + "raw." + "githubusercontent." + "com/almeidamrafael47-hub/recolector.py/main/datos_velas/{}.csv"
 
 CAMPOS = ["inicio", "regla", "par", "minutos", "apuesta", "entrada", "salida", "res", "orden"]
 
 # (nombre, par, temporalidades en minutos, apuesta, patron)
-# Estrategias depuradas: cada patron amarrado a su unico minuto ganador (>= 69% prueba)
 REGLAS = [
     ("USDMXN tamano Rm Vp baja [2m]", "USDMXN_otc", [2], "baja", "tamano Rm Vp baja"),
     ("CHFJPY tamano Rp VG sube [2m]", "CHFJPY_otc", [2], "sube", "tamano Rp VG sube"),
@@ -57,7 +56,6 @@ REGLAS = [
 ]
 velas = {r[1]: {} for r in REGLAS}
 
-
 cola = []
 
 
@@ -74,8 +72,9 @@ def enviar_cola():
     if TG_TOKEN and TG_CHAT:
         try:
             datos = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
-            urllib.request.urlopen(f"https://telegram.org{TG_TOKEN}/sendMessage", datos, timeout=15)
+            url_tg = "https://" + "api." + "telegram." + f"org/bot{TG_TOKEN}/sendMessage"
 
+            urllib.request.urlopen(url_tg, datos, timeout=15)
         except Exception as e:
             print("Error Telegram:", type(e).__name__)
 
@@ -88,7 +87,7 @@ def agregar(par, filas):
                 t = int(float(crudo))
             except ValueError:
                 t = int(datetime.fromisoformat(str(crudo).replace("Z", "+00:00")).timestamp())
-            if t + 60 <= time.time():  # solo velas cerradas
+            if t + 60 <= time.time():
                 velas[par][t] = tuple(float(v[k]) for k in ("open", "high", "low", "close"))
         except Exception:
             pass
@@ -102,13 +101,13 @@ def historia(par):
         print("Sin historial guardado", par, type(e).__name__)
 
 
-vivas = {}      # minuto que se esta formando: par -> [t, open, high, low, close]
+vivas = {}
 ultimo_tick = {}
 ultimo_precio = {}
 
 
 async def escuchar(api, par):
-    """Arma las velas de 1 minuto con el precio en vivo (igual que radar_nube)."""
+    """Arma las velas de 1 minuto con el precio en vivo."""
     primera = None
     while True:
         try:
@@ -118,7 +117,7 @@ async def escuchar(api, par):
                 ultimo_precio[par] = px
                 ts = float(tick.get("time") or tick.get("timestamp") or ahora)
                 ts = ts / 1000 if ts > 1e12 else ts
-                ts -= round((ts - ahora) / 3600) * 3600   # por si el servidor usa otra zona horaria
+                ts -= round((ts - ahora) / 3600) * 3600
                 t = int(ts) // 60 * 60
                 primera = primera or t
                 ultimo_tick[par] = ahora
@@ -129,7 +128,7 @@ async def escuchar(api, par):
                     v[2], v[3], v[4] = max(v[2], px), min(v[3], px), px
                 else:
                     continue
-                if t > primera:          # el primer minuto llega incompleto
+                if t > primera:
                     velas[par][t] = tuple(v[1:])
         except Exception as e:
             print("Sin precio en vivo", par, type(e).__name__)
@@ -138,14 +137,14 @@ async def escuchar(api, par):
 
 def agrupar(par, tf):
     d = pd.DataFrame.from_dict(velas[par], orient="index", columns=list("ohlc")).sort_index()
-    d = d[d.index < int(time.time()) // 60 * 60]   # solo minutos ya cerrados
+    d = d[d.index < int(time.time()) // 60 * 60]
     g = d.groupby(d.index // (tf * 60)).agg(n=("c", "size"), o=("o", "first"), h=("h", "max"),
                                            l=("l", "min"), c=("c", "last"))
     return g[g.n >= max(1, int(round(tf * 0.9)))]
 
 
 def claves(g):
-    """Todas las descripciones de la ultima vela, igual que en el analisis."""
+    """Todas las descripciones de la ultima vela."""
     o, c = g.o.values, g.c.values
     cuerpo = np.abs(c - o)
     promedio = pd.Series(cuerpo).rolling(20).mean().shift(1).values
@@ -238,7 +237,6 @@ async def operar(api, nombre, par, tf, apuesta, k):
         orden = "no"
         print("Error de orden", par, type(e).__name__, str(e)[:80])
     avisar(f"{par} {apuesta.upper()} {tf}m | {nombre} | orden: {orden}")
-    # Espera la duracion exacta desde la entrada real para evitar falsos WIN por desfase
     await asyncio.sleep(max(1.0, (t_entrada + tf * 60) - time.time()))
     salida = ultimo_precio.get(par)
     if salida is None:
@@ -282,7 +280,6 @@ async def main():
                   f"{sum(not t.done() for t in tareas)}")
         for nombre, par, tfs, apuesta, patron in REGLAS:
             for tf in tfs:
-                # la vela de tf minutos acaba de cerrar y quedan 30 min de turno
                 if minuto % tf or time.time() - inicio > 5.5 * 3600 - 1800:
                     continue
                 k = minuto // tf - 1
