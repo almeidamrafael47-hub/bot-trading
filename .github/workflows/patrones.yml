@@ -1,0 +1,26 @@
+name: Robot patrones demo
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "10 */6 * * *"
+permissions:
+  contents: write
+concurrency:
+  group: robot-patrones
+  cancel-in-progress: false
+jobs:
+  ejecutar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install BinaryOptionsToolsV2 pandas numpy
+      - name: Ejecutar robot
+        env:
+          PO_SSID: ${{ secrets.PO_SSID_DEMO }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 -u radar_patrones.py
