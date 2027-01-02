@@ -1,0 +1,264 @@
+# -*- coding: utf-8 -*-
+"""Robot DEMO: prueba reglas fijas de patrones con velas nuevas. No cambiar las reglas a mitad de semana."""
+import asyncio
+import csv
+import io
+import os
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+try:
+    from BinaryOptionsToolsV2.pocketoption import PocketOptionAsync
+except ImportError:
+    PocketOptionAsync = None
+
+SSID = os.environ.get("PO_SSID", "").strip()
+TG_TOKEN = "".join(os.environ.get("TELEGRAM_TOKEN", "").split())
+TG_CHAT = "".join(os.environ.get("TELEGRAM_CHAT_ID", "").split())
+TZ = ZoneInfo("Australia/Perth")
+MONTO = 1.0
+ARCHIVO = "patrones_demo.csv"
+HISTORIA = "https://raw.githubusercontent.com/almeidamrafael47-hub/recolector.py/main/datos_velas/{}.csv"
+CAMPOS = ["inicio", "regla", "par", "minutos", "apuesta", "entrada", "salida", "res", "orden"]
+
+# (nombre, par, temporalidades en minutos, apuesta, patron)
+REGLAS = [
+    ("USDMXN tamano Rm Vp baja", "USDMXN_otc", [2], "baja", "tamano Rm Vp baja"),
+    ("CHFNOK color+tendencia RRR baja", "CHFNOK_otc", [10, 11, 13, 14, 15, 19], "sube", "color+tendencia RRR baja"),
+    ("LBPUSD color VVR", "LBPUSD_otc", [14, 16, 18, 19, 20, 21, 22, 23], "sube", "color VVR"),
+    ("BHDCNY color+tendencia VVV sube", "BHDCNY_otc", [5, 7, 8, 11, 12, 13], "baja", "color+tendencia VVV sube"),
+    ("CHFJPY color RRV", "CHFJPY_otc", [18, 20, 21, 22, 23, 24], "sube", "color RRV"),
+    ("EURNZD color RV", "EURNZD_otc", [13, 17, 19, 21, 24], "baja", "color RV"),
+    ("EURUSD color+tendencia RRV baja", "EURUSD_otc", [12, 16, 17, 18, 19], "baja", "color+tendencia RRV baja"),
+    ("USDCAD color VVV", "USDCAD_otc", [10, 14, 19, 20], "baja", "color VVV"),
+    ("ZARUSD color+tendencia VRV baja", "ZARUSD_otc", [9, 10, 11], "baja", "color+tendencia VRV baja"),
+    ("CADCHF mecha RRR mechas", "CADCHF_otc", [9, 12], "baja", "mecha RRR mechas"),
+    ("AUDCAD color VRRV", "AUDCAD_otc", [10, 11, 12], "baja", "color VRRV"),
+    ("AUDCHF color VRRV", "AUDCHF_otc", [10, 11, 12], "sube", "color VRRV"),
+    ("AUDUSD color RVRR", "AUDUSD_otc", [7, 12, 13, 17], "baja", "color RVRR"),
+    ("GBPAUD color VVRR", "GBPAUD_otc", [4, 6, 7, 16], "baja", "color VVRR"),
+    ("UAHUSD color RRRV", "UAHUSD_otc", [3, 12, 15], "sube", "color RRRV"),
+    ("USDARS color RVRV", "USDARS_otc", [17, 20], "baja", "color RVRV"),
+    ("USDCHF canal bajista RR", "USDCHF_otc", [5, 6, 7, 11], "baja", "canal bajista RR"),
+    ("USDCLP color+tendencia RRV baja", "USDCLP_otc", [9, 11, 17, 19], "sube", "color+tendencia RRV baja"),
+    ("USDCNH color RVRR", "USDCNH_otc", [8, 9, 10, 11], "sube", "color RVRR"),
+    ("USDDZD mecha VVR normal", "USDDZD_otc", [4, 6, 11], "sube", "mecha VVR normal"),
+]
+velas = {r[1]: {} for r in REGLAS}
+
+
+cola = []
+
+
+def avisar(texto):
+    print(texto)
+    cola.append(texto)
+
+
+def enviar_cola():
+    if not cola:
+        return
+    texto = "[PATRONES DEMO]\n" + "\n".join(cola)
+    cola.clear()
+    if TG_TOKEN and TG_CHAT:
+        try:
+            datos = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", datos, timeout=15)
+        except Exception as e:
+            print("Error Telegram:", type(e).__name__)
+
+
+def agregar(par, filas):
+    for v in filas:
+        try:
+            crudo = v.get("time", v.get("timestamp"))
+            try:
+                t = int(float(crudo))
+            except ValueError:
+                t = int(datetime.fromisoformat(str(crudo).replace("Z", "+00:00")).timestamp())
+            if t + 60 <= time.time():  # solo velas cerradas
+                velas[par][t] = tuple(float(v[k]) for k in ("open", "high", "low", "close"))
+        except Exception:
+            pass
+
+
+def historia(par):
+    try:
+        texto = urllib.request.urlopen(HISTORIA.format(par), timeout=60).read().decode()
+        agregar(par, csv.DictReader(io.StringIO(texto)))
+    except Exception as e:
+        print("Sin historial guardado", par, type(e).__name__)
+
+
+async def actualizar(api, par):
+    try:
+        agregar(par, await asyncio.wait_for(api.candles(par, 60, 300), 20))
+    except Exception as e:
+        print("Sin velas", par, type(e).__name__, str(e)[:60])
+
+
+def agrupar(par, tf):
+    d = pd.DataFrame.from_dict(velas[par], orient="index", columns=list("ohlc")).sort_index()
+    g = d.groupby(d.index // (tf * 60)).agg(n=("c", "size"), o=("o", "first"), h=("h", "max"),
+                                           l=("l", "min"), c=("c", "last"))
+    return g[g.n >= max(1, int(round(tf * 0.9)))]
+
+
+def claves(g):
+    """Todas las descripciones de la ultima vela, igual que en el analisis."""
+    o, c = g.o.values, g.c.values
+    cuerpo = np.abs(c - o)
+    promedio = pd.Series(cuerpo).rolling(20).mean().shift(1).values
+    color = ["V" if x > y else "R" if x < y else "D" for x, y in zip(c, o)]
+    tam = ["p" if a < 0.7 * m else "G" if a > 1.5 * m else "m" for a, m in zip(cuerpo, promedio)]
+    ema = pd.Series(c).ewm(span=20, adjust=False).mean().values
+    t = "sube" if ema[-1] > ema[-6] else "baja"
+    s = "".join(color[-5:])
+    out = {"color " + s[-n:] for n in (2, 3, 4, 5) if "D" not in s[-n:]}
+    w = c[-10:]
+    x = np.arange(10) - 4.5
+    b = (x * w).sum() / 82.5
+    res = w - w.mean() - b * x
+    var = ((w - w.mean()) ** 2).sum()
+    if var > 0 and 1 - (res * res).sum() / var >= 0.75 and "D" not in s[-2:]:
+        out.add(f"canal {'alcista' if b > 0 else 'bajista'} {s[-2:]}")
+    if "D" not in s[-3:]:
+        lleno = cuerpo[-1] / max(g.h.values[-1] - g.l.values[-1], 1e-12)
+        tipo = "llena" if lleno >= 0.7 else "mechas" if lleno <= 0.35 else "normal"
+        out |= {f"color+tendencia {s[-3:]} {t}", f"tamano {color[-2]}{tam[-2]} {color[-1]}{tam[-1]} {t}",
+                f"mecha {s[-3:]} {tipo}"}
+        if cuerpo[-1] > cuerpo[-2] > cuerpo[-3]:
+            out.add(f"crecientes {s[-3:]} {t}")
+    return out
+
+
+def hay_senal(par, tf, k, patron):
+    """True si la vela k (recien cerrada) completa el patron."""
+    g = agrupar(par, tf)
+    if len(g) < 26 or g.index[-1] != k or k - g.index[-6] != 5:
+        return False
+    return patron in claves(g)
+
+
+def filas_guardadas():
+    try:
+        with open(ARCHIVO, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
+
+
+def anotar(fila):
+    nuevo = not os.path.exists(ARCHIVO)
+    with open(ARCHIVO, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CAMPOS)
+        if nuevo:
+            w.writeheader()
+        w.writerow(fila)
+
+
+def resumen():
+    filas = filas_guardadas()
+    lineas = ["ACUMULADO"]
+    for nombre, *_ in REGLAS:
+        v = [r for r in filas if r["regla"] == nombre and r["res"] in ("WIN", "LOS")]
+        g = sum(r["res"] == "WIN" for r in v)
+        lineas.append(f"{nombre}: {g}/{len(v)}" + (f" ({100 * g / len(v):.1f}%)" if v else ""))
+    avisar("\n".join(lineas))
+
+
+def subir():
+    if not os.path.exists(ARCHIVO) or os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, timeout=90)
+    git("config", "user.name", "patrones-bot")
+    git("config", "user.email", "patrones-bot@users.noreply.github.com")
+    git("add", ARCHIVO)
+    if git("commit", "-m", "patrones demo").returncode == 0:
+        git("pull", "--rebase", "--autostash")
+        r = git("push")
+        if r.returncode != 0:
+            print("git push fallo:", r.stderr[-200:])
+
+
+async def operar(api, nombre, par, tf, apuesta, k):
+    precio_senal = agrupar(par, tf).c.iloc[-1]
+    inicio = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+    orden = "si"
+    try:
+        enviar = api.buy if apuesta == "sube" else api.sell
+        await asyncio.wait_for(enviar(par, MONTO, tf * 60), 15)
+    except Exception as e:
+        orden = "no"
+        print("Error de orden", par, type(e).__name__, str(e)[:80])
+    avisar(f"{par} {apuesta.upper()} {tf}m | {nombre} | orden: {orden}")
+    # Resultado medido igual que en el analisis: cierre de la vela siguiente contra la del patron
+    await asyncio.sleep(max(0, (k + 2) * tf * 60 + 8 - time.time()))
+    for _ in range(6):
+        await actualizar(api, par)
+        if (k + 2) * tf * 60 - 60 in velas[par]:
+            break
+        await asyncio.sleep(5)
+    g = agrupar(par, tf)
+    if k + 1 not in g.index:
+        print("Sin vela de resultado", par, tf)
+        return
+    salida = g.c.loc[k + 1]
+    mov = (salida - precio_senal) * (1 if apuesta == "sube" else -1)
+    res = "EMP" if mov == 0 else ("WIN" if mov > 0 else "LOS")
+    anotar(dict(inicio=inicio, regla=nombre, par=par, minutos=tf, apuesta=apuesta,
+                entrada=precio_senal, salida=salida, res=res, orden=orden))
+    avisar(f"{res} {par} {tf}m")
+
+
+async def main():
+    if PocketOptionAsync is None or '"isDemo":1' not in SSID.replace(" ", ""):
+        avisar('Falta un SSID DEMO ("isDemo":1). Este robot no opera en cuenta real.')
+        enviar_cola()
+        raise SystemExit(1)
+    api = PocketOptionAsync(SSID)
+    await asyncio.sleep(5)
+    saldo = await asyncio.wait_for(api.balance(), 30)
+    for par in velas:
+        historia(par)
+        await actualizar(api, par)
+    avisar(f"Robot de patrones activo | saldo demo {saldo} | {MONTO} por orden | velas: "
+           + ", ".join(f"{p} {len(v)}" for p, v in velas.items()))
+    enviar_cola()
+    inicio, ultimo, tareas = time.time(), None, set()
+    while time.time() - inicio < 5.5 * 3600:
+        minuto = int(time.time()) // 60
+        if minuto == ultimo or time.time() % 60 < 3:
+            await asyncio.sleep(0.5)
+            continue
+        ultimo = minuto
+        await asyncio.gather(*(actualizar(api, par) for par in velas))
+        for nombre, par, tfs, apuesta, patron in REGLAS:
+            for tf in tfs:
+                # la vela de tf minutos acaba de cerrar y quedan 30 min de turno
+                if minuto % tf or time.time() - inicio > 5.5 * 3600 - 1800:
+                    continue
+                k = minuto // tf - 1
+                if minuto * 60 - 60 in velas[par] and hay_senal(par, tf, k, patron):
+                    t = asyncio.create_task(operar(api, nombre, par, tf, apuesta, k))
+                    tareas.add(t)
+        if minuto % 60 == 0:
+            resumen()
+            await asyncio.to_thread(subir)
+        await asyncio.to_thread(enviar_cola)
+    if tareas:
+        await asyncio.gather(*tareas, return_exceptions=True)
+    resumen()
+    enviar_cola()
+    subir()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
