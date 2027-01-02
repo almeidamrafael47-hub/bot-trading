@@ -26,6 +26,7 @@ TZ = ZoneInfo("Australia/Perth")
 MONTO = 1.0
 ARCHIVO = "patrones_demo.csv"
 HISTORIA = "https://githubusercontent.com{}.csv"
+
 CAMPOS = ["inicio", "regla", "par", "minutos", "apuesta", "entrada", "salida", "res", "orden"]
 
 # (nombre, par, temporalidades en minutos, apuesta, patron)
@@ -74,6 +75,7 @@ def enviar_cola():
         try:
             datos = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": texto[:3900]}).encode()
             urllib.request.urlopen(f"https://telegram.org{TG_TOKEN}/sendMessage", datos, timeout=15)
+
         except Exception as e:
             print("Error Telegram:", type(e).__name__)
 
