@@ -20,7 +20,7 @@ jobs:
       - run: pip install BinaryOptionsToolsV2 pandas numpy
       - name: Ejecutar robot
         env:
-          PO_SSID: ${{ secrets.PO_SSID_DEMO }}
+          PO_SSID: ${{ secrets.PO_SSID }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 -u radar_patrones.py
