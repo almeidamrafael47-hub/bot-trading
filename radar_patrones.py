@@ -97,15 +97,41 @@ def historia(par):
         print("Sin historial guardado", par, type(e).__name__)
 
 
-async def actualizar(api, par):
-    try:
-        agregar(par, await asyncio.wait_for(api.candles(par, 60, 300), 20))
-    except Exception as e:
-        print("Sin velas", par, type(e).__name__, str(e)[:60])
+vivas = {}      # minuto que se esta formando: par -> [t, open, high, low, close]
+ultimo_tick = {}
+
+
+async def escuchar(api, par):
+    """Arma las velas de 1 minuto con el precio en vivo (igual que radar_nube)."""
+    primera = None
+    while True:
+        try:
+            async for tick in await api.subscribe_symbol(par):
+                px = float(tick.get("price") or tick.get("close") or tick.get("value"))
+                ahora = time.time()
+                ts = float(tick.get("time") or tick.get("timestamp") or ahora)
+                ts = ts / 1000 if ts > 1e12 else ts
+                ts -= round((ts - ahora) / 3600) * 3600   # por si el servidor usa otra zona horaria
+                t = int(ts) // 60 * 60
+                primera = primera or t
+                ultimo_tick[par] = ahora
+                v = vivas.get(par)
+                if v is None or t > v[0]:
+                    v = vivas[par] = [t, px, px, px, px]
+                elif t == v[0]:
+                    v[2], v[3], v[4] = max(v[2], px), min(v[3], px), px
+                else:
+                    continue
+                if t > primera:          # el primer minuto llega incompleto
+                    velas[par][t] = tuple(v[1:])
+        except Exception as e:
+            print("Sin precio en vivo", par, type(e).__name__)
+        await asyncio.sleep(5)
 
 
 def agrupar(par, tf):
     d = pd.DataFrame.from_dict(velas[par], orient="index", columns=list("ohlc")).sort_index()
+    d = d[d.index < int(time.time()) // 60 * 60]   # solo minutos ya cerrados
     g = d.groupby(d.index // (tf * 60)).agg(n=("c", "size"), o=("o", "first"), h=("h", "max"),
                                            l=("l", "min"), c=("c", "last"))
     return g[g.n >= max(1, int(round(tf * 0.9)))]
@@ -201,11 +227,6 @@ async def operar(api, nombre, par, tf, apuesta, k):
     avisar(f"{par} {apuesta.upper()} {tf}m | {nombre} | orden: {orden}")
     # Resultado medido igual que en el analisis: cierre de la vela siguiente contra la del patron
     await asyncio.sleep(max(0, (k + 2) * tf * 60 + 8 - time.time()))
-    for _ in range(6):
-        await actualizar(api, par)
-        if (k + 2) * tf * 60 - 60 in velas[par]:
-            break
-        await asyncio.sleep(5)
     g = agrupar(par, tf)
     if k + 1 not in g.index:
         print("Sin vela de resultado", par, tf)
@@ -228,9 +249,10 @@ async def main():
     saldo = await asyncio.wait_for(api.balance(), 30)
     for par in velas:
         historia(par)
-        await actualizar(api, par)
-    avisar(f"Robot de patrones activo | saldo demo {saldo} | {MONTO} por orden | velas: "
-           + ", ".join(f"{p} {len(v)}" for p, v in velas.items()))
+    fondo = [asyncio.create_task(escuchar(api, p)) for p in velas]
+    await asyncio.sleep(20)
+    avisar(f"Robot de patrones activo | saldo demo {saldo} | {MONTO} por orden | "
+           + f"{sum(time.time() - ultimo_tick.get(p, 0) < 30 for p in velas)}/{len(velas)} pares con precio en vivo")
     enviar_cola()
     inicio, ultimo, tareas = time.time(), None, set()
     while time.time() - inicio < 5.5 * 3600:
@@ -239,7 +261,10 @@ async def main():
             await asyncio.sleep(0.5)
             continue
         ultimo = minuto
-        await asyncio.gather(*(actualizar(api, par) for par in velas))
+        if minuto % 10 == 0:
+            vivos = sum(time.time() - ultimo_tick.get(p, 0) < 90 for p in velas)
+            print(f"{datetime.now(TZ):%H:%M} | pares con precio en vivo: {vivos}/{len(velas)} | ordenes en curso: "
+                  f"{sum(not t.done() for t in tareas)}")
         for nombre, par, tfs, apuesta, patron in REGLAS:
             for tf in tfs:
                 # la vela de tf minutos acaba de cerrar y quedan 30 min de turno
