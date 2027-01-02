@@ -30,3 +30,17 @@ inicio,regla,par,minutos,apuesta,entrada,salida,res,orden
 2027-01-02 17:56:03,USDMXN tamano Rm Vp baja,USDMXN_otc,2,baja,17.9092,17.8821,WIN,si
 2027-01-02 17:52:03,BHDCNY color+tendencia VVV sube,BHDCNY_otc,7,baja,18.40396,18.40438,LOS,si
 2027-01-02 19:24:01,CADCHF color VVRVR [4m],CADCHF_otc,4,sube,0.63971,0.63749,LOS,si
+2027-01-02 20:04:01,CHFNOK color VRVVV [4m],CHFNOK_otc,4,baja,11.305,11.318,LOS,si
+2027-01-02 20:16:01,CHFJPY tamano Rp VG sube [2m],CHFJPY_otc,2,sube,188.619,188.513,LOS,si
+2027-01-02 20:12:01,EURNZD color+tendencia VVR baja [7m],EURNZD_otc,7,baja,1.92396,1.92374,WIN,si
+2027-01-02 20:16:01,USDMXN mecha RVR normal [8m],USDMXN_otc,8,baja,17.7471,17.7294,WIN,si
+2027-01-02 20:16:01,LBPUSD color VRRR [8m],LBPUSD_otc,8,sube,1.0319e-05,1.0522e-05,WIN,si
+2027-01-02 20:18:01,GBPAUD color RVVR [9m],GBPAUD_otc,9,baja,1.86622,1.86825,LOS,si
+2027-01-02 20:26:01,USDMXN tamano Rm Vp baja [2m],USDMXN_otc,2,baja,17.7373,17.7131,WIN,si
+2027-01-02 20:20:01,AUDCHF mecha VVR normal [10m],AUDCHF_otc,10,baja,0.55243,0.5492,WIN,si
+2027-01-02 20:30:01,EURNZD color RVRVV [5m],EURNZD_otc,5,baja,1.92864,1.92374,WIN,si
+2027-01-02 20:38:01,USDMXN tamano Rm Vp baja [2m],USDMXN_otc,2,baja,17.6625,17.6367,WIN,si
+2027-01-02 20:36:01,USDCNH color RVRR [9m],USDCNH_otc,9,sube,66.69176,66.69225,WIN,si
+2027-01-02 20:40:01,EURNZD color+tendencia VVR baja [7m],EURNZD_otc,7,baja,1.92308,1.92846,LOS,si
+2027-01-02 20:50:01,USDMXN tamano Rm Vp baja [2m],USDMXN_otc,2,baja,17.6134,17.5972,WIN,si
+2027-01-02 20:55:01,ZARUSD mecha VVV llena [5m],ZARUSD_otc,5,baja,0.064588,0.064638,LOS,si
